@@ -1,6 +1,6 @@
 //! Anthropic API request parsing.
 
-use super::{AiProvider, AiRequest, Message};
+use super::{deserialize_max_tokens, deserialize_or_absent, AiProvider, AiRequest, Message};
 use serde::Deserialize;
 
 /// Anthropic messages API request format
@@ -8,9 +8,11 @@ use serde::Deserialize;
 struct AnthropicRequest {
     model: Option<String>,
     messages: Option<Vec<AnthropicMessage>>,
+    #[serde(default, deserialize_with = "deserialize_max_tokens")]
     max_tokens: Option<u32>,
     system: Option<AnthropicSystem>,
     // Legacy completion API
+    #[serde(default, deserialize_with = "deserialize_or_absent")]
     prompt: Option<String>,
 }
 
@@ -264,5 +266,44 @@ mod tests {
         assert_eq!(req.messages[0].role, "user");
         assert_eq!(req.messages[1].role, "assistant");
         assert_eq!(req.messages[2].role, "user");
+    }
+
+    #[test]
+    fn test_parse_max_tokens_beyond_u32() {
+        let body = r#"{
+            "model": "claude-3-opus-20240229",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 5000000000
+        }"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(req.max_tokens, Some(u32::MAX));
+    }
+
+    #[test]
+    fn test_parse_ignores_prompt_of_another_type() {
+        let body = r#"{
+            "model": "claude-3-opus-20240229",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 1024,
+            "prompt": 5
+        }"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].content, "Hello");
+    }
+
+    #[test]
+    fn test_unreadable_bodies_stay_unreadable() {
+        let bodies = [
+            r#"{"model": "claude-3-opus-20240229", "messages": [{"role": "user", "content": null}]}"#,
+            r#"{"model": "claude-3-opus-20240229", "messages": [{"role": "user"}]}"#,
+            r#"{"model": "claude-3-opus-20240229", "prompt": 5}"#,
+        ];
+
+        for body in bodies {
+            assert!(parse_request(body).is_none(), "body was read: {body}");
+        }
     }
 }
