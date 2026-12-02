@@ -4,7 +4,7 @@ pub mod anthropic;
 pub mod openai;
 pub mod schema;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
 /// Detected AI provider
@@ -109,6 +109,44 @@ pub fn detect_provider(path: &str, headers: &HashMap<String, Vec<String>>) -> Ai
     AiProvider::Unknown
 }
 
+/// Read `max_tokens` as the request schemas define it: an integer of at least
+/// 1, with no upper bound. A value above `u32::MAX` is kept as `u32::MAX`
+/// instead of making the whole body unreadable, so it is still compared with
+/// `max-tokens-per-request`. `0` is read as it always was; a value below zero,
+/// or with a fractional part, is still an error.
+fn deserialize_max_tokens<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(number) = Option::<serde_json::Number>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+
+    if let Some(n) = number.as_u64() {
+        return Ok(Some(u32::try_from(n).unwrap_or(u32::MAX)));
+    }
+
+    // The schema also accepts an integer written with a fraction, as `1024.0`
+    match number.as_f64() {
+        Some(f) if f >= 0.0 && f.fract() == 0.0 => Ok(Some(f as u32)),
+        _ => Err(serde::de::Error::custom(
+            "max_tokens must be a non-negative integer",
+        )),
+    }
+}
+
+/// Read a field the schemas do not constrain, such as `prompt` next to
+/// `messages`: a value of another shape is read as absent instead of making
+/// the whole body unreadable.
+fn deserialize_or_absent<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 /// Parse request body based on detected provider
 pub fn parse_request(provider: AiProvider, body: &str) -> Option<AiRequest> {
     match provider {
@@ -150,5 +188,105 @@ mod tests {
             detect_provider("/openai/deployments/gpt-4/chat/completions", &headers),
             AiProvider::Azure
         );
+    }
+
+    /// A body of each accepted shape is read.
+    #[test]
+    fn test_parser_reads_a_body_of_each_shape_the_schema_accepts() {
+        let bodies = [
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4", "messages": [{"role": "user", "content": "Hello"}]}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4", "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1"}]}
+                ]}"#,
+            ),
+            (
+                AiProvider::Azure,
+                r#"{"model": "gpt-4", "messages": [{"role": "assistant", "content": null}]}"#,
+            ),
+            (
+                AiProvider::Unknown,
+                r#"{"model": "gpt-4", "messages": [{"role": "assistant", "content": null}]}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}], "prompt": 5}"#,
+            ),
+            (
+                AiProvider::Unknown,
+                r#"{"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}], "prompt": [5]}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-3.5-turbo-instruct", "prompt": "Say hello"}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-3.5-turbo-instruct", "prompt": ["Say hello", "Say goodbye"]}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-3.5-turbo-instruct", "prompt": []}"#,
+            ),
+            (
+                AiProvider::Unknown,
+                r#"{"model": "gpt-3.5-turbo-instruct", "prompt": ["Say hello"]}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 5000000000}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 100.0}"#,
+            ),
+            (
+                AiProvider::Anthropic,
+                r#"{"model": "claude-3-opus-20240229", "max_tokens": 1024,
+                    "system": [{"type": "text", "text": "Be brief."}],
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": "Hello"},
+                        {"type": "image", "source": {"type": "base64", "data": "..."}}
+                    ]}]}"#,
+            ),
+            (
+                AiProvider::Anthropic,
+                r#"{"model": "claude-3-opus-20240229", "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": "Hi"}], "prompt": 5}"#,
+            ),
+            (
+                AiProvider::Anthropic,
+                r#"{"model": "claude-3-opus-20240229", "max_tokens": 5000000000,
+                    "messages": [{"role": "user", "content": "Hi"}]}"#,
+            ),
+            (
+                AiProvider::Anthropic,
+                r#"{"model": "claude-3-opus-20240229", "max_tokens": 1024.0,
+                    "messages": [{"role": "user", "content": "Hi"}]}"#,
+            ),
+            (
+                AiProvider::Unknown,
+                r#"{"model": "claude-3-opus-20240229", "max_tokens": 5000000000,
+                    "messages": [{"role": "user", "content": "Hi"}]}"#,
+            ),
+        ];
+
+        for (provider, body) in bodies {
+            let validation = schema::validate_request(provider, body);
+            assert!(
+                validation.valid,
+                "the schema rejects {body}: {:?}",
+                validation.errors
+            );
+            assert!(
+                parse_request(provider, body).is_some(),
+                "the schema accepts a body the parser cannot read ({provider:?}): {body}"
+            );
+        }
     }
 }
