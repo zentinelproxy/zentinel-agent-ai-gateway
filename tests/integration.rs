@@ -1619,3 +1619,144 @@ async fn test_clean_body_with_null_content_message_is_allowed() {
     client.close().await.unwrap();
     handle.abort();
 }
+
+// ============================================================================
+// PII Redaction Tests
+// ============================================================================
+
+fn redact_config() -> AiGatewayConfig {
+    AiGatewayConfig {
+        pii_action: PiiAction::Redact,
+        ..Default::default()
+    }
+}
+
+fn replaced_body(response: &zentinel_agent_protocol::AgentResponse) -> String {
+    let mutation = response
+        .request_body_mutation
+        .as_ref()
+        .expect("a body replacement");
+    let data = mutation.data.as_ref().expect("replacement data");
+    String::from_utf8(BASE64.decode(data).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn test_pii_redacted_with_the_body_length_kept() {
+    let (mut client, handle) = start_agent(redact_config()).await;
+    let body = openai_request(
+        "gpt-4",
+        &[(
+            "user",
+            "Mail john@example.com, SSN 123-45-6789, then summarize",
+        )],
+    );
+    let response = send_request(
+        &mut client,
+        "redact-1",
+        "/v1/chat/completions",
+        &body,
+        HashMap::new(),
+    )
+    .await;
+    assert!(matches!(response.decision, Decision::Allow));
+    let redacted = replaced_body(&response);
+    assert_eq!(redacted.len(), body.len(), "the Content-Length still holds");
+    assert!(!redacted.contains("john@example.com") && !redacted.contains("123-45-6789"));
+    assert!(redacted.contains("[EMAIL]") && redacted.contains("[SSN]"));
+    assert!(redacted.contains("then summarize"));
+    let value: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+    assert_eq!(value["model"], "gpt-4");
+    assert!(response.audit.tags.contains(&"pii-redacted".to_string()));
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_clean_request_is_not_replaced_in_redact_mode() {
+    let (mut client, handle) = start_agent(redact_config()).await;
+    let body = openai_request("gpt-4", &[("user", "What is the capital of France?")]);
+    let response = send_request(
+        &mut client,
+        "redact-2",
+        "/v1/chat/completions",
+        &body,
+        HashMap::new(),
+    )
+    .await;
+    assert!(matches!(response.decision, Decision::Allow));
+    assert!(response.request_body_mutation.is_none());
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// PII written with a JSON escape is in the content the checks read but not
+/// in the raw text the masks see: the body is refused, not forwarded.
+#[tokio::test]
+async fn test_unredactable_pii_is_refused_in_block_mode() {
+    let (mut client, handle) = start_agent(redact_config()).await;
+    let body = openai_request("gpt-4", &[("user", r"write to john\u0040example.com")]);
+    let response = send_request(
+        &mut client,
+        "redact-3",
+        "/v1/chat/completions",
+        &body,
+        HashMap::new(),
+    )
+    .await;
+    assert!(
+        matches!(response.decision, Decision::Block { status: 403, .. }),
+        "got {:?}",
+        response.decision
+    );
+    assert!(response
+        .audit
+        .reason_codes
+        .contains(&"PII_UNREDACTABLE".to_string()));
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// In `request-body-mode "stream"` the earlier chunks have already gone
+/// upstream, so a body with PII cannot be redacted and is refused.
+#[tokio::test]
+async fn test_streamed_body_with_pii_is_refused_in_redact_mode() {
+    let (client, handle) = start_agent(redact_config()).await;
+    let body = openai_request("gpt-4", &[("user", "Mail john@example.com today")]);
+    let headers_event = RequestHeadersEvent {
+        metadata: test_metadata("redact-4"),
+        method: "POST".to_string(),
+        uri: "/v1/chat/completions".to_string(),
+        headers: HashMap::new(),
+    };
+    client
+        .send_request_headers("redact-4", &headers_event)
+        .await
+        .unwrap();
+    let (first, second) = body.split_at(body.len() / 2);
+    let mut response = None;
+    for (index, (part, last)) in [(first, false), (second, true)].into_iter().enumerate() {
+        let event = RequestBodyChunkEvent {
+            correlation_id: "redact-4".to_string(),
+            data: BASE64.encode(part),
+            is_last: last,
+            total_size: Some(body.len()),
+            chunk_index: index as u32,
+            bytes_received: part.len(),
+        };
+        response = Some(
+            client
+                .send_request_body_chunk("redact-4", &event)
+                .await
+                .unwrap(),
+        );
+    }
+    let response = response.unwrap();
+    assert!(
+        matches!(response.decision, Decision::Block { status: 403, .. }),
+        "got {:?}",
+        response.decision
+    );
+    assert!(response.request_body_mutation.is_none());
+    client.close().await.unwrap();
+    handle.abort();
+}

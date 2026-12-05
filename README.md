@@ -142,7 +142,7 @@ block in the Zentinel configuration can override them; see
 | `--prompt-injection` | `true` | Prompt injection detection. Env `PROMPT_INJECTION`. |
 | `--jailbreak-detection` | `true` | Jailbreak detection. Env `JAILBREAK_DETECTION`. |
 | `--pii-detection` | `true` | PII detection. Env `PII_DETECTION`. |
-| `--pii-action` | `log` | `block` or `log`. `redact` is accepted but not implemented and behaves like `log`. Env `PII_ACTION`. |
+| `--pii-action` | `log` | `block`, `redact` or `log`. `redact` masks the PII in the request body before it is forwarded (see [PII redaction](#pii-redaction)). Env `PII_ACTION`. |
 | `--schema-validation` | `false` | Validate the body against the provider's request schema. Env `SCHEMA_VALIDATION`. |
 | `--allowed-models` | empty (all) | Comma-separated model allowlist. Matching is by substring in either direction, so `gpt-4` also allows `gpt-4o`. Env `ALLOWED_MODELS`. |
 | `--max-tokens` | `0` (no limit) | Block requests whose `max_tokens` field exceeds this. Requests without the field pass. Env `MAX_TOKENS`. |
@@ -235,7 +235,7 @@ Headers the agent returns:
 
 | Header | When |
 |---|---|
-| `X-AI-Gateway-Provider`, `X-AI-Gateway-Model`, `X-AI-Gateway-Tokens-Estimated`, `X-AI-Gateway-Cost-Estimated`, `X-AI-Gateway-PII-Detected`, `X-AI-Gateway-Schema-Valid` | Request headers on an allowed request |
+| `X-AI-Gateway-Provider`, `X-AI-Gateway-Model`, `X-AI-Gateway-Tokens-Estimated`, `X-AI-Gateway-Cost-Estimated`, `X-AI-Gateway-PII-Detected`, `X-AI-Gateway-PII-Redacted`, `X-AI-Gateway-Schema-Valid` | Request headers on an allowed request |
 | `X-RateLimit-Limit-Requests`, `X-RateLimit-Remaining-Requests`, `X-RateLimit-Limit-Tokens`, `X-RateLimit-Remaining-Tokens`, `X-RateLimit-Reset` | Response headers, when a rate limit is set |
 | `X-AI-Gateway-Blocked`, `X-AI-Gateway-Blocked-Reason`, `X-AI-Gateway-Schema-Errors`, `Retry-After` | On a block |
 
@@ -260,6 +260,31 @@ The agent reports counters (`ai_gateway_requests_total`,
 `ai_gateway_requests_blocked_total`, `ai_gateway_prompt_injection_detections_total`,
 `ai_gateway_pii_detections_total`, `ai_gateway_jailbreak_detections_total`) and
 an `ai_gateway_in_flight_requests` gauge over the protocol.
+
+### PII redaction
+
+With `pii-action "redact"`, an allowed request whose body holds PII is
+forwarded with the PII masked. Every string value of the JSON body is
+searched, not only the prompt (a `user` field holding an email address is
+masked too); object keys are left alone. Each match is overwritten in place
+with a mask of the same length: the type's label padded with `*`
+(`john@example.com` becomes `[EMAIL]*********`), or only `*` when the match is
+shorter than the label. The body keeps its length and its JSON structure, so
+it can be forwarded under the request's `Content-Length` in Zentinel's
+default `request-body-mode "buffer"`. The request carries
+`X-AI-Gateway-PII-Redacted` with the types masked, and the audit tag
+`pii-redacted`.
+
+The agent never forwards a body it could not redact. In block mode it refuses
+the request with 403 (`PII_UNREDACTABLE`) when
+
+- PII is still found after masking, for example an address written with JSON
+  escapes (`john\u0040example.com`), which the masks do not see, or
+- the body came in more than one chunk, as with `request-body-mode "stream"`:
+  the earlier chunks have already gone upstream.
+
+Use `request-body-mode "buffer"` (the default) or `"inspect-first"` on routes
+that redact. Responses are not redacted.
 
 ### As a library
 
