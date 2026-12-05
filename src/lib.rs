@@ -27,7 +27,8 @@ use zentinel_agent_protocol::v2::{
     HealthStatus, MetricsReport, ShutdownReason,
 };
 use zentinel_agent_protocol::{
-    AgentResponse, AuditMetadata, EventType, HeaderOp, RequestBodyChunkEvent, RequestHeadersEvent,
+    AgentResponse, AuditMetadata, BodyMutation, Decision, EventType, HeaderOp,
+    RequestBodyChunkEvent, RequestHeadersEvent,
 };
 
 /// Action to take when PII is detected
@@ -35,7 +36,7 @@ use zentinel_agent_protocol::{
 pub enum PiiAction {
     /// Block the request
     Block,
-    /// Redact PII and continue (not yet implemented - requires body modification)
+    /// Mask PII in the request body and forward it (see `redact_pii`)
     Redact,
     /// Log only, allow request
     #[default]
@@ -292,6 +293,9 @@ struct RequestState {
     provider: AiProvider,
     /// Accumulated body chunks
     body_chunks: Vec<Vec<u8>>,
+    /// `chunk_index` of the last chunk received, which a body replacement
+    /// answers
+    last_chunk_index: u32,
     /// Client IP for rate limiting
     client_ip: String,
 }
@@ -467,14 +471,134 @@ impl AiGatewayAgent {
         };
 
         // Build response with checks
-        self.check_request(
-            &config,
-            &ai_request,
-            &state.provider,
-            &body_str,
-            &state.client_ip,
-        )
-        .await
+        let response = self
+            .check_request(
+                &config,
+                &ai_request,
+                &state.provider,
+                &body_str,
+                &state.client_ip,
+            )
+            .await;
+        if config.pii_detection_enabled
+            && config.pii_action == PiiAction::Redact
+            && matches!(response.decision, Decision::Allow)
+        {
+            return self.redact_pii(&config, state, &body_str, response);
+        }
+        response
+    }
+
+    /// Mask the PII in an allowed request's body before it is forwarded.
+    ///
+    /// Every string value of the JSON body is masked in place, keeping the
+    /// body's length (see `PiiDetector::mask_json_values`), and the masked
+    /// body replaces the original. A body that cannot be redacted is never
+    /// forwarded as it is in block mode: it is refused with 403 when
+    ///
+    /// - it came in more than one chunk, as in `request-body-mode "stream"`,
+    ///   where the earlier chunks have already gone upstream, or
+    /// - PII is still found after masking (written with JSON escapes), or
+    ///   the masked body is no longer JSON.
+    ///
+    /// In detect-only mode (`block-mode` off) such a body is forwarded and
+    /// tagged.
+    fn redact_pii(
+        &self,
+        config: &AiGatewayConfig,
+        state: &RequestState,
+        body: &str,
+        mut response: AgentResponse,
+    ) -> AgentResponse {
+        let (masked, mut types) = self
+            .pii_detector
+            .mask_json_values(body)
+            .unwrap_or_else(|| (body.to_string(), Vec::new()));
+        let clean = self.masked_body_is_clean(state.provider, &masked);
+        if types.is_empty() && clean {
+            // Nothing to redact.
+            return response;
+        }
+        let unredactable = if !clean {
+            // PII the masks could not reach, for example written with JSON
+            // escapes, which the parsed content shows and the raw text does
+            // not.
+            types.extend(self.content_pii_types(state.provider, &masked));
+            types.sort_by_key(|t| *t as u8);
+            types.dedup();
+            Some("pii-remains")
+        } else if state.body_chunks.len() > 1 {
+            Some("body-streamed")
+        } else {
+            None
+        };
+        let names = types
+            .iter()
+            .map(|t| t.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Some(reason) = unredactable {
+            warn!(reason, pii = %names, "PII found but the body could not be redacted");
+            if config.block_mode {
+                return AgentResponse::block(403, Some("Forbidden".to_string()))
+                    .add_response_header(HeaderOp::Set {
+                        name: "X-AI-Gateway-Blocked".to_string(),
+                        value: "true".to_string(),
+                    })
+                    .add_response_header(HeaderOp::Set {
+                        name: "X-AI-Gateway-Blocked-Reason".to_string(),
+                        value: format!("pii-unredactable:{reason}"),
+                    })
+                    .with_audit(AuditMetadata {
+                        tags: vec![
+                            "ai-gateway".to_string(),
+                            "blocked".to_string(),
+                            format!("pii:{names}"),
+                        ],
+                        reason_codes: vec!["PII_UNREDACTABLE".to_string()],
+                        ..Default::default()
+                    });
+            }
+            response.audit.tags.push("pii-unredacted".to_string());
+            response
+                .audit
+                .reason_codes
+                .push("PII_UNREDACTABLE".to_string());
+            return response;
+        }
+        info!(pii = %names, "PII redacted from the request body");
+        response.audit.tags.push("pii-redacted".to_string());
+        response.audit.reason_codes.push("PII_REDACTED".to_string());
+        response
+            .add_request_header(HeaderOp::Set {
+                name: "X-AI-Gateway-PII-Redacted".to_string(),
+                value: names,
+            })
+            .with_request_body_mutation(BodyMutation::replace(
+                state.last_chunk_index,
+                BASE64.encode(masked.as_bytes()),
+            ))
+    }
+
+    /// Whether a masked body is still JSON and its request content holds no
+    /// PII the masks missed.
+    fn masked_body_is_clean(&self, provider: AiProvider, masked: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(masked).is_ok()
+            && providers::parse_request(provider, masked).is_some()
+            && self.content_pii_types(provider, masked).is_empty()
+    }
+
+    /// The PII types in the request content of `body`, as the checks read it.
+    fn content_pii_types(&self, provider: AiProvider, body: &str) -> Vec<PiiType> {
+        providers::parse_request(provider, body)
+            .map(|request| {
+                request
+                    .all_content()
+                    .iter()
+                    .flat_map(|content| self.pii_detector.detect_types(content))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Run all security checks on the parsed AI request
@@ -870,6 +994,7 @@ impl AgentHandlerV2 for AiGatewayAgent {
             RequestState {
                 provider,
                 body_chunks: Vec::new(),
+                last_chunk_index: 0,
                 client_ip: event.metadata.client_ip.clone(),
             },
         );
@@ -892,6 +1017,7 @@ impl AgentHandlerV2 for AiGatewayAgent {
         if let Ok(decoded) = BASE64.decode(&event.data) {
             state.body_chunks.push(decoded);
         }
+        state.last_chunk_index = event.chunk_index;
 
         // Process on last chunk
         if event.is_last {
