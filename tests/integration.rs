@@ -1621,6 +1621,141 @@ async fn test_clean_body_with_null_content_message_is_allowed() {
 }
 
 // ============================================================================
+// Schema Validation Tests: assistant messages with tool calls
+//
+// With `schema-validation-enabled` and `block-mode`, an assistant message with
+// `tool_calls` may leave out `content` (or set it to null), as the OpenAI API
+// allows. `content` is still required on every other message.
+// ============================================================================
+
+/// Schema validation on, with the default checks and `block-mode` on.
+fn schema_block_config() -> AiGatewayConfig {
+    AiGatewayConfig {
+        schema_validation_enabled: true,
+        block_mode: true,
+        ..Default::default()
+    }
+}
+
+/// A whole tool-call exchange: the assistant message that asks for the call
+/// has no `content`.
+const TOOL_CALL_ROUND_TRIP: &str = r#"{"model": "gpt-4", "messages": [
+    {"role": "user", "content": "What is the weather in Paris?"},
+    {"role": "assistant", "tool_calls": [
+        {"id": "call_1", "type": "function",
+         "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}
+    ]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"},
+    {"role": "user", "content": "Thanks"}
+]}"#;
+
+#[tokio::test]
+async fn test_schema_validation_assistant_tool_calls_without_content_allowed() {
+    let (mut client, handle) = start_agent(schema_block_config()).await;
+
+    let bodies = [
+        (
+            "no content",
+            tool_call_request("gpt-4", "What is the weather in Paris?", None),
+        ),
+        (
+            "content: null",
+            tool_call_request("gpt-4", "What is the weather in Paris?", Some("null")),
+        ),
+        (
+            "round trip with no content",
+            TOOL_CALL_ROUND_TRIP.to_string(),
+        ),
+    ];
+
+    for (i, (what, body)) in bodies.iter().enumerate() {
+        let response = send_request(
+            &mut client,
+            &format!("test-tc-1-{i}"),
+            "/v1/chat/completions",
+            body,
+            HashMap::new(),
+        )
+        .await;
+
+        assert!(
+            matches!(response.decision, Decision::Allow),
+            "{what}: {:?}",
+            response.decision
+        );
+        assert!(
+            response.request_headers.iter().any(
+                |h| matches!(h, zentinel_agent_protocol::HeaderOp::Set { name, value }
+                    if name == "X-AI-Gateway-Schema-Valid" && value == "true")
+            ),
+            "{what}: no X-AI-Gateway-Schema-Valid: true"
+        );
+        assert!(
+            response.audit.tags.contains(&"schema-valid".to_string()),
+            "{what}: tags {:?}",
+            response.audit.tags
+        );
+    }
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+#[tokio::test]
+async fn test_schema_validation_content_still_required_without_tool_calls() {
+    let (mut client, handle) = start_agent(schema_block_config()).await;
+
+    let bodies = [
+        (
+            "assistant without tool_calls",
+            r#"{"model": "gpt-4", "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant"}
+            ]}"#,
+        ),
+        (
+            "user",
+            r#"{"model": "gpt-4", "messages": [{"role": "user"}]}"#,
+        ),
+        (
+            "tool",
+            r#"{"model": "gpt-4", "messages": [
+                {"role": "user", "content": "Hello"},
+                {"role": "tool", "tool_call_id": "call_1"}
+            ]}"#,
+        ),
+    ];
+
+    for (i, (what, body)) in bodies.iter().enumerate() {
+        let response = send_request(
+            &mut client,
+            &format!("test-tc-2-{i}"),
+            "/v1/chat/completions",
+            body,
+            HashMap::new(),
+        )
+        .await;
+
+        assert!(
+            matches!(response.decision, Decision::Block { status: 400, .. }),
+            "{what}: {:?}",
+            response.decision
+        );
+        assert!(
+            response
+                .audit
+                .reason_codes
+                .contains(&"SCHEMA_VALIDATION_FAILED".to_string()),
+            "{what}: reason codes {:?}",
+            response.audit.reason_codes
+        );
+    }
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+// ============================================================================
 // PII Redaction Tests
 // ============================================================================
 

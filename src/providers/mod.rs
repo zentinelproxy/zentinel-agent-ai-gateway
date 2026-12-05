@@ -206,6 +206,26 @@ mod tests {
                 ]}"#,
             ),
             (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4", "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "tool_calls": [{"id": "call_1"}]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"}
+                ]}"#,
+            ),
+            (
+                AiProvider::Azure,
+                r#"{"model": "gpt-4", "messages": [
+                    {"role": "assistant", "tool_calls": [{"id": "call_1"}]}
+                ]}"#,
+            ),
+            (
+                AiProvider::Unknown,
+                r#"{"model": "gpt-4", "messages": [
+                    {"role": "assistant", "tool_calls": [{"id": "call_1"}]}
+                ]}"#,
+            ),
+            (
                 AiProvider::Azure,
                 r#"{"model": "gpt-4", "messages": [{"role": "assistant", "content": null}]}"#,
             ),

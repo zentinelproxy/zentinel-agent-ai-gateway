@@ -28,6 +28,13 @@ impl SchemaValidationResult {
 }
 
 /// OpenAI Chat Completion request schema
+///
+/// Every message needs a `content`, which may be `null`, except an assistant
+/// message with a non-empty `tool_calls` array: the OpenAI API lets it leave
+/// `content` out. The `if`/`else` on a message states this; `content` is typed
+/// by `properties` whenever it is present, and `tool_calls` is typed by
+/// `properties` too (the `minItems` in the `if` only decides which branch
+/// applies).
 const OPENAI_CHAT_SCHEMA: &str = r#"{
     "$schema": "http://json-schema.org/draft-07/schema#",
     "title": "OpenAI Chat Completion Request",
@@ -43,7 +50,17 @@ const OPENAI_CHAT_SCHEMA: &str = r#"{
             "minItems": 1,
             "items": {
                 "type": "object",
-                "required": ["role", "content"],
+                "required": ["role"],
+                "if": {
+                    "properties": {
+                        "role": {"const": "assistant"},
+                        "tool_calls": {"minItems": 1}
+                    },
+                    "required": ["role", "tool_calls"]
+                },
+                "else": {
+                    "required": ["content"]
+                },
                 "properties": {
                     "role": {
                         "type": "string",
@@ -495,6 +512,128 @@ mod tests {
             "temperature": 5.0
         }"#;
         let result = validate_openai_chat(body);
+        assert!(!result.valid);
+    }
+
+    /// The `tool_calls` member of an assistant message
+    const TOOL_CALLS: &str = r#""tool_calls": [
+        {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    ]"#;
+
+    /// A chat body whose messages are the given JSON objects
+    fn chat_with_messages(messages: &[&str]) -> String {
+        format!(
+            r#"{{"model": "gpt-4", "messages": [{}]}}"#,
+            messages.join(", ")
+        )
+    }
+
+    #[test]
+    fn test_openai_chat_assistant_tool_calls_content_is_optional() {
+        let messages = [
+            (
+                "content absent",
+                format!(r#"{{"role": "assistant", {TOOL_CALLS}}}"#),
+            ),
+            (
+                "content null",
+                format!(r#"{{"role": "assistant", "content": null, {TOOL_CALLS}}}"#),
+            ),
+            (
+                "content empty",
+                format!(r#"{{"role": "assistant", "content": "", {TOOL_CALLS}}}"#),
+            ),
+            (
+                "content text",
+                format!(r#"{{"role": "assistant", "content": "Looking it up", {TOOL_CALLS}}}"#),
+            ),
+            (
+                "content parts",
+                format!(
+                    r#"{{"role": "assistant", "content": [{{"type": "text", "text": "Hi"}}], {TOOL_CALLS}}}"#
+                ),
+            ),
+        ];
+
+        for (what, message) in messages {
+            let body = chat_with_messages(&[&message]);
+            let result = validate_openai_chat(&body);
+            assert!(result.valid, "{what}: {:?}", result.errors);
+        }
+    }
+
+    #[test]
+    fn test_openai_chat_tool_call_round_trip_is_valid() {
+        let assistant = format!(r#"{{"role": "assistant", {TOOL_CALLS}}}"#);
+        let body = chat_with_messages(&[
+            r#"{"role": "user", "content": "What is the weather in Paris?"}"#,
+            &assistant,
+            r#"{"role": "tool", "tool_call_id": "call_1", "content": "Sunny"}"#,
+            r#"{"role": "user", "content": "Thanks"}"#,
+        ]);
+        let result = validate_openai_chat(&body);
+        assert!(result.valid, "Errors: {:?}", result.errors);
+    }
+
+    #[test]
+    fn test_openai_chat_content_is_still_required_elsewhere() {
+        let messages = [
+            (
+                "assistant without tool_calls",
+                r#"{"role": "assistant"}"#.to_string(),
+            ),
+            ("user", r#"{"role": "user"}"#.to_string()),
+            ("system", r#"{"role": "system"}"#.to_string()),
+            (
+                "tool",
+                r#"{"role": "tool", "tool_call_id": "call_1"}"#.to_string(),
+            ),
+            (
+                "function",
+                r#"{"role": "function", "name": "lookup"}"#.to_string(),
+            ),
+            // Only an assistant message is relieved of `content` by `tool_calls`
+            (
+                "user with tool_calls",
+                format!(r#"{{"role": "user", {TOOL_CALLS}}}"#),
+            ),
+            (
+                "system with tool_calls",
+                format!(r#"{{"role": "system", {TOOL_CALLS}}}"#),
+            ),
+            // ... and only by a `tool_calls` that holds a call
+            (
+                "assistant with empty tool_calls",
+                r#"{"role": "assistant", "tool_calls": []}"#.to_string(),
+            ),
+        ];
+
+        for (what, message) in messages {
+            let body = chat_with_messages(&[&message]);
+            let result = validate_openai_chat(&body);
+            assert!(!result.valid, "{what} was accepted without content");
+            assert_eq!(
+                result.errors,
+                [r#"/messages/0: "content" is a required property"#],
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_openai_chat_assistant_tool_calls_content_keeps_its_type() {
+        for content in ["5", "true", r#"{"text": "Hi"}"#] {
+            let message = format!(r#"{{"role": "assistant", "content": {content}, {TOOL_CALLS}}}"#);
+            let result = validate_openai_chat(&chat_with_messages(&[&message]));
+            assert!(!result.valid, "content {content} was accepted");
+        }
+    }
+
+    #[test]
+    fn test_openai_chat_tool_calls_must_still_be_an_array() {
+        let result = validate_openai_chat(&chat_with_messages(&[
+            r#"{"role": "assistant", "tool_calls": "call_1"}"#,
+        ]));
         assert!(!result.valid);
     }
 
