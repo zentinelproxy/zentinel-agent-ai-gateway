@@ -224,7 +224,9 @@ allowlist, `max_tokens` limit, rate limit, prompt injection, jailbreak, PII.
   numbers (no Luhn check), and IPv4 addresses outside `127.`, `10.`, `192.168.`
   and `0.` (172.16/12 is reported).
 - **Schema validation**: OpenAI chat completions, OpenAI legacy completions and
-  Anthropic messages.
+  Anthropic messages. An OpenAI chat message needs a `content` (it may be
+  `null`), except an assistant message with a non-empty `tool_calls` array,
+  which may leave it out.
 - **Token estimate**: about four characters per token, over the messages and
   system prompt. Cost estimates use a fixed per-model price table in
   `src/lib.rs` and are rough.
