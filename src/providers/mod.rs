@@ -81,6 +81,7 @@ pub fn detect_provider(path: &str, headers: &HashMap<String, Vec<String>>) -> Ai
 
     if path.starts_with("/v1/chat/completions")
         || path.starts_with("/v1/completions")
+        || path.starts_with("/v1/responses")
         || path.starts_with("/v1/embeddings")
     {
         // Could be OpenAI or Anthropic - check headers
@@ -109,11 +110,25 @@ pub fn detect_provider(path: &str, headers: &HashMap<String, Vec<String>>) -> Ai
     AiProvider::Unknown
 }
 
-/// Read `max_tokens` as the request schemas define it: an integer of at least
-/// 1, with no upper bound. A value above `u32::MAX` is kept as `u32::MAX`
-/// instead of making the whole body unreadable, so it is still compared with
-/// `max-tokens-per-request`. `0` is read as it always was; a value below zero,
-/// or with a fractional part, is still an error.
+/// Read a token limit as the request schemas define it: an integer of at
+/// least 1, with no upper bound. A value above `u32::MAX` is kept as
+/// `u32::MAX`, so it is still compared with `max-tokens-per-request`. `0` is
+/// read as it always was. A value below zero, or with a fractional part, is
+/// not a limit: `None`.
+fn max_tokens_from_number(number: &serde_json::Number) -> Option<u32> {
+    if let Some(n) = number.as_u64() {
+        return Some(u32::try_from(n).unwrap_or(u32::MAX));
+    }
+
+    // The schema also accepts an integer written with a fraction, as `1024.0`
+    match number.as_f64() {
+        Some(f) if f >= 0.0 && f.fract() == 0.0 => Some(f as u32),
+        _ => None,
+    }
+}
+
+/// Read `max_tokens` (see [`max_tokens_from_number`]). A value that is not a
+/// limit makes the whole body unreadable.
 fn deserialize_max_tokens<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
 where
     D: Deserializer<'de>,
@@ -122,17 +137,9 @@ where
         return Ok(None);
     };
 
-    if let Some(n) = number.as_u64() {
-        return Ok(Some(u32::try_from(n).unwrap_or(u32::MAX)));
-    }
-
-    // The schema also accepts an integer written with a fraction, as `1024.0`
-    match number.as_f64() {
-        Some(f) if f >= 0.0 && f.fract() == 0.0 => Ok(Some(f as u32)),
-        _ => Err(serde::de::Error::custom(
-            "max_tokens must be a non-negative integer",
-        )),
-    }
+    max_tokens_from_number(&number)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("max_tokens must be a non-negative integer"))
 }
 
 /// Read a field the schemas do not constrain, such as `prompt` next to
@@ -178,6 +185,27 @@ mod tests {
         assert_eq!(
             detect_provider("/v1/messages", &headers),
             AiProvider::Anthropic
+        );
+    }
+
+    #[test]
+    fn test_detect_openai_responses_and_embeddings() {
+        let headers = HashMap::new();
+        for path in ["/v1/responses", "/v1/embeddings"] {
+            assert_eq!(
+                detect_provider(path, &headers),
+                AiProvider::OpenAI,
+                "path: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_detect_azure_embeddings_deployment() {
+        let headers = HashMap::new();
+        assert_eq!(
+            detect_provider("/openai/deployments/embed/embeddings", &headers),
+            AiProvider::Azure
         );
     }
 
@@ -266,6 +294,83 @@ mod tests {
                 r#"{"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 100.0}"#,
             ),
             (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4o", "input": "Hello"}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4o", "instructions": "Be brief.", "input": "Hello",
+                    "max_output_tokens": 100}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4o", "instructions": null, "input": "Hello",
+                    "max_output_tokens": null}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4o", "input": [
+                    {"role": "developer", "content": "Be brief."},
+                    {"role": "user", "content": "Hello"},
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": "Hello"},
+                        {"type": "input_image", "image_url": "http://example.com/a.png"}
+                    ]},
+                    {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
+                    {"type": "reasoning", "id": "rs_1", "summary": []}
+                ]}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4o", "input": [
+                    {"type": "message", "content": "No role."},
+                    {"role": "user", "content": [{"text": "No part type."}, {"type": "text", "text": "Chat part."}]},
+                    {"type": "function_call_output", "role": "user", "call_id": "call_1",
+                     "content": "Both.", "output": "Both."},
+                    {"type": "shell_call_output", "call_id": "call_2", "output": [
+                        {"stdout": "out", "stderr": "err", "outcome": {"type": "exit", "exit_code": 0}}
+                    ]},
+                    {"type": "function_call_output", "call_id": "call_3", "output": [
+                        {"type": "input_text", "text": "Text."}, {"type": "input_image"}
+                    ]},
+                    {"type": "custom_tool_call", "call_id": "call_4", "name": "g", "input": "text"},
+                    {"type": "code_interpreter_call", "id": "ci_1", "code": "x", "outputs": []}
+                ]}"#,
+            ),
+            (AiProvider::OpenAI, r#"{"model": "gpt-4o", "input": []}"#),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4o", "input": "Hello", "prompt": {"id": "pmpt_1", "variables": {}}}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "text-embedding-3-small", "input": "Hello"}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "text-embedding-3-small", "input": ["First", "Second"],
+                    "encoding_format": "float", "dimensions": 256}"#,
+            ),
+            (
+                AiProvider::Azure,
+                r#"{"model": "text-embedding-3-small", "input": ["First", "Second"]}"#,
+            ),
+            (
+                AiProvider::Azure,
+                r#"{"model": "gpt-4o", "input": "Hello"}"#,
+            ),
+            (
+                AiProvider::Unknown,
+                r#"{"model": "gpt-4o", "input": "Hello"}"#,
+            ),
+            (
+                AiProvider::Unknown,
+                r#"{"model": "gpt-4o", "instructions": "Be brief.", "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "Hello"}]}
+                ], "max_output_tokens": 100}"#,
+            ),
+            (
                 AiProvider::Anthropic,
                 r#"{"model": "claude-3-opus-20240229", "max_tokens": 1024,
                     "system": [{"type": "text", "text": "Be brief."}],
@@ -308,5 +413,57 @@ mod tests {
                 "the schema accepts a body the parser cannot read ({provider:?}): {body}"
             );
         }
+    }
+
+    /// The one body the schema accepts and the parser does not read: token
+    /// ids are valid input, and carry no text to check.
+    #[test]
+    fn test_schema_accepts_token_ids_that_the_parser_does_not_read() {
+        let bodies = [
+            r#"{"model": "text-embedding-3-small", "input": [1, 2, 3]}"#,
+            r#"{"model": "text-embedding-3-small", "input": [[1, 2], [3]]}"#,
+            r#"{"model": "gpt-4o", "input": [1, 2, 3]}"#,
+            // `instructions` does not make up for an `input` that is not read
+            r#"{"model": "gpt-4o", "instructions": "Be brief.", "input": [1, 2, 3]}"#,
+            r#"{"model": "text-embedding-3-small", "instructions": "Be brief.", "input": [[1, 2], [3]]}"#,
+        ];
+
+        for provider in [AiProvider::OpenAI, AiProvider::Azure, AiProvider::Unknown] {
+            for body in bodies {
+                let validation = schema::validate_request(provider, body);
+                assert!(
+                    validation.valid,
+                    "the schema rejects {body}: {:?}",
+                    validation.errors
+                );
+                assert!(
+                    parse_request(provider, body).is_none(),
+                    "token ids were read ({provider:?}): {body}"
+                );
+            }
+        }
+    }
+
+    /// A path that is not one of the known ones is parsed as OpenAI, then
+    /// Anthropic, so any JSON body with an `input` or `instructions` string is
+    /// read as an AI request there. This is intended: `prompt` is read the
+    /// same way.
+    #[test]
+    fn test_unknown_provider_reads_a_body_with_input_or_instructions() {
+        let headers = HashMap::new();
+        assert_eq!(
+            detect_provider("/api/search", &headers),
+            AiProvider::Unknown
+        );
+
+        let request = parse_request(AiProvider::Unknown, r#"{"input": "x"}"#).unwrap();
+        assert_eq!(request.provider, AiProvider::OpenAI);
+        assert_eq!(request.all_content(), vec!["x"]);
+
+        let request = parse_request(AiProvider::Unknown, r#"{"instructions": "x"}"#).unwrap();
+        assert_eq!(request.all_content(), vec!["x"]);
+
+        assert!(parse_request(AiProvider::Unknown, r#"{"input": [1, 2]}"#).is_none());
+        assert!(parse_request(AiProvider::Unknown, r#"{"input": 5}"#).is_none());
     }
 }

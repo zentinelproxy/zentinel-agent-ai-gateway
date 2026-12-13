@@ -26,12 +26,13 @@
 
 For teams that put an LLM API behind Zentinel and want a first, cheap filter in
 front of it. The agent detects the provider from the request path, parses the
-JSON body once it has all of it, and checks the messages and system prompt
-against fixed regular expressions, the model against an allowlist and the
-requested `max_tokens` against a limit. A failed check blocks with 403 (429 for
-rate limits, 400 for schema errors); with `--block-mode` off, detections are
-only logged and tagged. If the agent cannot be reached, the filter's
-`failure-mode` decides; the quick start uses `closed`.
+JSON body once it has all of it, and checks the messages, `input` and system
+prompt against fixed regular expressions, the model against an allowlist and the
+requested `max_tokens` (`max_output_tokens` for the Responses API) against a
+limit. A failed check blocks with 403 (429 for rate limits, 400 for schema
+errors); with `--block-mode` off, detections are only logged and tagged. If the
+agent cannot be reached, the filter's `failure-mode` decides; the quick start
+uses `closed`.
 
 The detectors are regular expressions, not a model. They catch the well-known
 phrasings and miss paraphrases, and some patterns over-match (see
@@ -145,7 +146,7 @@ block in the Zentinel configuration can override them; see
 | `--pii-action` | `log` | `block`, `redact` or `log`. `redact` masks the PII in the request body before it is forwarded (see [PII redaction](#pii-redaction)). Env `PII_ACTION`. |
 | `--schema-validation` | `false` | Validate the body against the provider's request schema. Env `SCHEMA_VALIDATION`. |
 | `--allowed-models` | empty (all) | Comma-separated model allowlist. Matching is by substring in either direction, so `gpt-4` also allows `gpt-4o`. Env `ALLOWED_MODELS`. |
-| `--max-tokens` | `0` (no limit) | Block requests whose `max_tokens` field exceeds this. Requests without the field pass. Env `MAX_TOKENS`. |
+| `--max-tokens` | `0` (no limit) | Block requests whose `max_tokens` or `max_output_tokens` field exceeds this. Requests without the field pass. Env `MAX_TOKENS`. |
 | `--add-cost-headers` | `true` | Add `X-AI-Gateway-Cost-Estimated`. Env `ADD_COST_HEADERS`. |
 | `--block-mode` | `true` | Block on prompt injection, jailbreak, PII (with `block`) and schema errors. `false` logs and tags only. Env `BLOCK_MODE`. |
 | `--fail-open` | `false` | Allow a body that is not valid UTF-8 instead of answering 400. Env `FAIL_OPEN`. |
@@ -210,9 +211,47 @@ body chunk it runs the checks in this order: schema validation, model
 allowlist, `max_tokens` limit, rate limit, prompt injection, jailbreak, PII.
 
 - **Provider detection** by path only: `/openai/deployments/` is Azure OpenAI;
-  `/v1/chat/completions`, `/v1/completions` and `/v1/embeddings` are OpenAI;
-  `/v1/messages` and `/v1/complete` are Anthropic. Anything else is parsed as
-  OpenAI, then Anthropic, and passes if neither fits.
+  `/v1/chat/completions`, `/v1/completions`, `/v1/responses` and
+  `/v1/embeddings` are OpenAI; `/v1/messages` and `/v1/complete` are Anthropic.
+  Anything else is parsed as OpenAI, then Anthropic, and passes if neither
+  fits.
+- **What is read**: the text the checks run on comes from
+  - `messages` (chat completions), where a message's `content` is a string or
+    an array of parts and only the `text` parts are read;
+  - `prompt` (legacy completions), a string or an array of strings;
+  - `input` (Responses API and embeddings): a string, an array of strings, or
+    an array of items. Of an item, two fields are read:
+    - `content` (a string or an array of parts) is read as a message of the
+      item's `role`, or of `user` when the item has no `role`;
+    - `output` (a string or an array of parts, as on `function_call_output`
+      and `shell_call_output`) is read as a `tool` message. An `output` that
+      is an object (a screenshot) or `null` has no text.
+
+    An item with both is read as both. In an array of parts, every part must
+    be an object, and the `text`, `refusal`, `stdout` and `stderr` of each
+    are read whatever its `type` is, or whether it has one. A part with no
+    such field (an image, a file) has no text. A part that is not an object,
+    or a text field that is neither a string nor `null`, makes the `input`
+    unreadable;
+  - `instructions` (Responses API), read as the system prompt;
+  - `system` (Anthropic).
+
+  Not read: any field of an item other than `content` and `output`, such as
+  the arguments of a `function_call` or the `input` of a `custom_tool_call`, a
+  `reasoning` item's `summary`, the `code` and `outputs` of a
+  `code_interpreter_call`, the `queries` and `results` of a `file_search_call`,
+  the `tools` of an `mcp_list_tools`. (The `tool_calls` of a chat message are
+  not read either.) Also not read: the `tools` of a request, and the `prompt`
+  of a Responses request (a stored prompt and its `variables`).
+
+  An `input` of token ids (`[1, 2, 3]` or `[[1, 2], [3]]`, which embeddings
+  accept) has no text to check and is not read: it is not an empty prompt. An
+  `input` that mixes strings, ids or items, or holds a malformed item, is not
+  read either. When a body has an `input` that is not read, the body is not
+  read at all, unless `messages` or `prompt` can be read: those are read as
+  they are, and `instructions` alone does not make up for the `input`. The
+  limit compared with `max-tokens-per-request` is the larger of `max_tokens`
+  and `max_output_tokens`; embeddings have neither.
 - **Prompt injection**: phrases such as "ignore previous instructions",
   "you are now a", "system prompt:", `[INST]`, `<<SYS>>`, and requests to
   reveal the system prompt.
@@ -223,10 +262,15 @@ allowlist, `max_tokens` limit, rate limit, prompt injection, jailbreak, PII.
 - **PII**: email, US SSN (`123-45-6789`), US phone numbers, 16-digit card
   numbers (no Luhn check), and IPv4 addresses outside `127.`, `10.`, `192.168.`
   and `0.` (172.16/12 is reported).
-- **Schema validation**: OpenAI chat completions, OpenAI legacy completions and
-  Anthropic messages. An OpenAI chat message needs a `content` (it may be
-  `null`), except an assistant message with a non-empty `tool_calls` array,
-  which may leave it out.
+- **Schema validation**: OpenAI chat completions, OpenAI legacy completions,
+  OpenAI Responses and embeddings, and Anthropic messages. A body with
+  `messages` is validated as chat, else one with `input` or `instructions` as
+  Responses or embeddings, else one with `prompt` as a legacy completion. An
+  OpenAI chat message needs a `content` (it may be `null`), except an assistant
+  message with a non-empty `tool_calls` array, which may leave it out. A
+  Responses or embeddings body needs a `model` and an `input` (or, without
+  `input`, a string `instructions`); `input` may be token ids, which are valid
+  but not read.
 - **Token estimate**: about four characters per token, over the messages and
   system prompt. Cost estimates use a fixed per-model price table in
   `src/lib.rs` and are rough.
@@ -286,7 +330,7 @@ the request with 403 (`PII_UNREDACTABLE`) when
   the earlier chunks have already gone upstream.
 
 Use `request-body-mode "buffer"` (the default) or `"inspect-first"` on routes
-that redact. Responses are not redacted.
+that redact. HTTP responses are not redacted.
 
 ### As a library
 
