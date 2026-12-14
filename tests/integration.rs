@@ -2073,6 +2073,24 @@ fn input_bodies(model: &str, text: &str) -> Vec<(&'static str, &'static str, Str
             "/openai/v1/responses",
             format!(r#"{{"model": "{model}", "input": "{text}"}}"#),
         ),
+        (
+            "responses: stored prompt variable next to input",
+            "/v1/responses",
+            format!(
+                r#"{{"model": "{model}", "input": "Hello",
+                    "prompt": {{"id": "pmpt_1", "version": "2", "variables": {{"question": "{text}"}}}}}}"#
+            ),
+        ),
+        (
+            "responses: stored prompt alone, variable as input_text part",
+            "/v1/responses",
+            format!(
+                r#"{{"model": "{model}", "prompt": {{"id": "pmpt_1", "variables": {{
+                    "picture": {{"type": "input_image", "image_url": "http://example.com/a.png"}},
+                    "question": {{"type": "input_text", "text": "{text}"}}
+                }}}}}}"#
+            ),
+        ),
     ]
 }
 

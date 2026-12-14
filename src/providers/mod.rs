@@ -399,6 +399,25 @@ mod tests {
                 r#"{"model": "claude-3-opus-20240229", "max_tokens": 5000000000,
                     "messages": [{"role": "user", "content": "Hi"}]}"#,
             ),
+            // A stored prompt, with and without `input`
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4o", "prompt": {"id": "pmpt_1", "variables": {"q": "Hi"}}}"#,
+            ),
+            (
+                AiProvider::OpenAI,
+                r#"{"model": "gpt-4o", "prompt": {"id": "pmpt_1", "version": "2"}}"#,
+            ),
+            (
+                AiProvider::Azure,
+                r#"{"model": "gpt-4o", "input": "Hello", "prompt": {"id": "pmpt_1",
+                    "variables": {"q": {"type": "input_text", "text": "Hi"},
+                                  "p": {"type": "input_image", "image_url": "http://example.com/a.png"}}}}"#,
+            ),
+            (
+                AiProvider::Unknown,
+                r#"{"model": "gpt-4o", "prompt": {"id": "pmpt_1", "variables": {"q": "Hi"}}}"#,
+            ),
         ];
 
         for (provider, body) in bodies {

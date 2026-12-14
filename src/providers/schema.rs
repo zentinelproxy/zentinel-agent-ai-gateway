@@ -225,8 +225,9 @@ const OPENAI_COMPLETION_SCHEMA: &str = r#"{
 /// (or `null`); it needs no `type`. Anything else about an item is left open,
 /// as new kinds of item appear.
 ///
-/// A body needs `input` or, without it, a string `instructions`, so that a
-/// body the schema accepts has text for the parser to read. The exception is
+/// A body needs `input` or, without it, a string `instructions` or a stored
+/// `prompt` (an object), so that a body the schema accepts is one the parser
+/// reads. The values of a stored prompt's `variables` are strings or parts. The exception is
 /// token ids: they are valid input and the parser does not read them (see
 /// `parse_request`). `anyOf` is used for `input` because an empty array is
 /// each of the array forms at once.
@@ -235,7 +236,17 @@ const OPENAI_INPUT_SCHEMA: &str = r##"{
     "title": "OpenAI Responses and Embeddings Request",
     "type": "object",
     "required": ["model"],
-    "if": {"not": {"required": ["input"]}},
+    "if": {
+        "not": {
+            "anyOf": [
+                {"required": ["input"]},
+                {
+                    "required": ["prompt"],
+                    "properties": {"prompt": {"type": "object"}}
+                }
+            ]
+        }
+    },
     "then": {
         "required": ["instructions"],
         "properties": {"instructions": {"type": "string"}}
@@ -292,6 +303,22 @@ const OPENAI_INPUT_SCHEMA: &str = r##"{
             ]
         },
         "instructions": {"type": ["string", "null"]},
+        "prompt": {
+            "if": {"type": "object"},
+            "then": {
+                "properties": {
+                    "variables": {
+                        "type": ["object", "null"],
+                        "additionalProperties": {
+                            "anyOf": [
+                                {"type": "string"},
+                                {"$ref": "#/definitions/part"}
+                            ]
+                        }
+                    }
+                }
+            }
+        },
         "max_output_tokens": {
             "type": ["integer", "null"],
             "minimum": 1
@@ -526,11 +553,13 @@ pub fn validate_anthropic_messages(body: &str) -> SchemaValidationResult {
 }
 
 /// Whether a body is shaped as a Responses API or embeddings request: it has
-/// an `input` or `instructions`. This is tried before `prompt`, because a
-/// Responses API body may carry a `prompt` that is a template object, not the
-/// text of a legacy completion.
+/// an `input` or `instructions`, or a `prompt` that is an object (a stored
+/// prompt, not the text of a legacy completion). This is tried before the
+/// completion schema for that reason.
 fn is_input_body(value: &Value) -> bool {
-    value.get("input").is_some() || value.get("instructions").is_some()
+    value.get("input").is_some()
+        || value.get("instructions").is_some()
+        || value.get("prompt").is_some_and(Value::is_object)
 }
 
 /// Validate request body based on provider, auto-detecting the request type
@@ -1032,6 +1061,20 @@ mod tests {
             (
                 "temperature is out of range",
                 r#"{"model": "gpt-4o", "input": "Hello", "temperature": 3}"#,
+            ),
+            (
+                "stored prompt variables are an array",
+                r#"{"model": "gpt-4o", "prompt": {"id": "pmpt_1", "variables": ["Hi"]}}"#,
+            ),
+            (
+                "a stored prompt variable is a number",
+                r#"{"model": "gpt-4o", "input": "Hello",
+                    "prompt": {"id": "pmpt_1", "variables": {"q": 5}}}"#,
+            ),
+            (
+                "a stored prompt variable part has text that is not a string",
+                r#"{"model": "gpt-4o",
+                    "prompt": {"id": "pmpt_1", "variables": {"q": {"type": "input_text", "text": 5}}}}"#,
             ),
         ];
 

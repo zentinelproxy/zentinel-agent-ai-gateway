@@ -20,8 +20,9 @@ struct OpenAiRequest {
     #[serde(default, deserialize_with = "deserialize_max_tokens")]
     max_tokens: Option<u32>,
     // Legacy completions API
-    #[serde(default, deserialize_with = "deserialize_or_absent")]
-    prompt: Option<OpenAiPrompt>,
+    // Legacy completions take a string or strings; the Responses API takes a
+    // stored prompt, an object. See `read_prompt`.
+    prompt: Option<Value>,
     // Responses API and embeddings; see `read_input`
     input: Option<Value>,
     // Responses API: the system prompt; see `parse_request`
@@ -38,14 +39,6 @@ struct OpenAiMessage {
     role: String,
     /// `null` or absent on an assistant message that carries `tool_calls`
     content: Option<OpenAiContent>,
-}
-
-/// Legacy prompt: a string, or an array of strings (a batch of prompts)
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum OpenAiPrompt {
-    Text(String),
-    Batch(Vec<String>),
 }
 
 /// Content can be a string or an array (for vision models)
@@ -179,6 +172,65 @@ fn read_item(item: &Value) -> Option<Vec<Message>> {
 /// object, or an array that mixes shapes. The array is read whole or not at
 /// all, so that no part of it is left unseen. An empty array is readable and
 /// has no text, as an empty `prompt` array is.
+/// What a body's `prompt` is.
+enum Prompt {
+    /// Legacy completions: the prompt or prompts, each a `user` message.
+    Completion(Vec<String>),
+    /// Responses API: a stored prompt, `{"id", "version", "variables"}`, read
+    /// for the text of its variables (see [`read_variables`]); `None` when they
+    /// cannot be read.
+    Stored(Option<Vec<Message>>),
+}
+
+/// Read a body's `prompt`. A string or an array of strings is a legacy
+/// completion prompt and an object is a stored prompt. Anything else (token
+/// ids, or an array that mixes them with strings) is not read, as before.
+fn read_prompt(prompt: &Value) -> Option<Prompt> {
+    match prompt {
+        Value::String(text) => Some(Prompt::Completion(vec![text.clone()])),
+        Value::Array(entries) if entries.iter().all(Value::is_string) => Some(Prompt::Completion(
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+        )),
+        Value::Object(stored) => Some(Prompt::Stored(read_variables(stored.get("variables")))),
+        _ => None,
+    }
+}
+
+/// Read the `variables` of a stored prompt: the values put into the prompt's
+/// text, so text of the request like `input`. Each value is a string, or an
+/// input part (`input_text`, `input_image`, `input_file`) read by its text
+/// fields as the parts of `input` are (see [`content_text`]); a string, and a
+/// part with text, is a `user` message. No `variables`, or `null`, is none.
+/// `None` for `variables` that are not an object, or a value of another shape:
+/// the stored prompt cannot be read.
+fn read_variables(variables: Option<&Value>) -> Option<Vec<Message>> {
+    let variables = match variables {
+        None | Some(Value::Null) => return Some(Vec::new()),
+        Some(Value::Object(variables)) => variables,
+        Some(_) => return None,
+    };
+
+    let mut messages = Vec::new();
+    for value in variables.values() {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            Value::Object(_) => content_text(&Value::Array(vec![value.clone()]))?,
+            _ => return None,
+        };
+        if !text.is_empty() {
+            messages.push(Message {
+                role: "user".to_string(),
+                content: text,
+            });
+        }
+    }
+    Some(messages)
+}
+
 fn read_input(input: &Value) -> Option<Vec<Message>> {
     let user = |text: &str| Message {
         role: "user".to_string(),
@@ -222,19 +274,19 @@ pub fn parse_request(body: &str) -> Option<AiRequest> {
         }
     }
 
-    // Handle legacy completions format: each prompt is its own user message
-    let has_prompt = parsed.prompt.is_some();
-    match parsed.prompt {
-        Some(OpenAiPrompt::Text(prompt)) => messages.push(Message {
-            role: "user".to_string(),
-            content: prompt,
-        }),
-        Some(OpenAiPrompt::Batch(prompts)) => {
+    // Handle legacy completions format: each prompt is its own user message.
+    // A stored prompt (Responses API) is read below, with `input`.
+    let prompt = parsed.prompt.as_ref().and_then(read_prompt);
+    let mut stored_prompt = None;
+    let has_prompt = matches!(prompt, Some(Prompt::Completion(_)));
+    match prompt {
+        Some(Prompt::Completion(prompts)) => {
             messages.extend(prompts.into_iter().map(|prompt| Message {
                 role: "user".to_string(),
                 content: prompt,
             }));
         }
+        Some(Prompt::Stored(variables)) => stored_prompt = Some(variables),
         None => {}
     }
 
@@ -250,6 +302,15 @@ pub fn parse_request(body: &str) -> Option<AiRequest> {
         return None;
     }
     messages.extend(input.into_iter().flatten());
+
+    // A stored prompt is read for its variables. Variables that cannot be read
+    // make the body unreadable as an `input` that cannot be read does.
+    let has_stored_prompt = stored_prompt.is_some();
+    match stored_prompt {
+        Some(Some(variables)) => messages.extend(variables),
+        Some(None) if !chat_or_prompt_read => return None,
+        Some(None) | None => {}
+    }
 
     // `instructions` is the system prompt. It is kept apart from `messages`, so
     // that a `system` or `developer` message in `input` does not replace it:
@@ -271,7 +332,7 @@ pub fn parse_request(body: &str) -> Option<AiRequest> {
 
     // An empty prompt array or `input` has nothing to scan, but is still an
     // AI request
-    if messages.is_empty() && !has_prompt && !has_input && !has_instructions {
+    if messages.is_empty() && !has_prompt && !has_input && !has_instructions && !has_stored_prompt {
         return None;
     }
 
@@ -1087,5 +1148,94 @@ mod tests {
         for body in bodies {
             assert!(parse_request(body).is_none(), "body was read: {body}");
         }
+    }
+
+    // A stored prompt (Responses API) is read for its variables (#15).
+
+    #[test]
+    fn test_parse_stored_prompt_variables_next_to_input() {
+        let body = r#"{"model": "gpt-4o", "input": "Hello", "prompt": {
+            "id": "pmpt_1", "version": "2", "variables": {
+                "name": "Ada",
+                "question": {"type": "input_text", "text": "What is a lemma?"},
+                "picture": {"type": "input_image", "image_url": "http://example.com/a.png"},
+                "file": {"type": "input_file", "file_id": "file-1"}
+            }
+        }}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(
+            texts(&req),
+            vec![
+                ("user", "Hello"),
+                ("user", "Ada"),
+                ("user", "What is a lemma?"),
+            ]
+        );
+    }
+
+    /// A stored prompt is a request on its own: its variables are read, and
+    /// with none it is still an AI request (`allowed-models`, the limits).
+    #[test]
+    fn test_parse_stored_prompt_alone() {
+        let body = r#"{"model": "gpt-4o", "prompt": {"id": "pmpt_1", "variables": {"q": "Hi"}}}"#;
+        let req = parse_request(body).unwrap();
+        assert_eq!(texts(&req), vec![("user", "Hi")]);
+
+        for prompt in [
+            r#"{"id": "pmpt_1"}"#,
+            r#"{"id": "pmpt_1", "variables": null}"#,
+            r#"{"id": "pmpt_1", "variables": {}}"#,
+        ] {
+            let body = format!(r#"{{"model": "gpt-4o", "prompt": {prompt}}}"#);
+            let req = parse_request(&body).unwrap();
+            assert!(req.messages.is_empty(), "{body}");
+            assert_eq!(req.model, Some("gpt-4o".to_string()));
+        }
+    }
+
+    /// Variables that cannot be read make the body unreadable, next to `input`
+    /// and `instructions` too: the body would be taken as checked with the
+    /// variables unseen.
+    #[test]
+    fn test_parse_unreadable_stored_prompt_variables_make_the_body_unreadable() {
+        for variables in [
+            r#"["Hi"]"#,
+            r#""Hi""#,
+            r#"{"q": 5}"#,
+            r#"{"q": ["Hi"]}"#,
+            r#"{"q": {"type": "input_text", "text": 5}}"#,
+        ] {
+            for rest in [
+                "",
+                r#""input": "Hello", "#,
+                r#""instructions": "Be brief.", "#,
+            ] {
+                let body = format!(
+                    r#"{{"model": "gpt-4o", {rest}"prompt": {{"id": "pmpt_1", "variables": {variables}}}}}"#
+                );
+                assert!(parse_request(&body).is_none(), "body was read: {body}");
+            }
+        }
+    }
+
+    /// Next to chat `messages` that were read, unreadable variables are left
+    /// out, as an `input` that cannot be read is.
+    #[test]
+    fn test_parse_unreadable_stored_prompt_leaves_chat_readable() {
+        let body = r#"{"model": "gpt-4o", "messages": [{"role": "user", "content": "Hello"}],
+            "prompt": {"id": "pmpt_1", "variables": {"q": 5}}}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(texts(&req), vec![("user", "Hello")]);
+    }
+
+    /// An `input` that cannot be read still makes the body unreadable when a
+    /// stored prompt is there: the prompt does not make up for it.
+    #[test]
+    fn test_parse_stored_prompt_does_not_make_up_for_unreadable_input() {
+        let body = r#"{"model": "gpt-4o", "input": [1, 2, 3],
+            "prompt": {"id": "pmpt_1", "variables": {"q": "Hi"}}}"#;
+        assert!(parse_request(body).is_none());
     }
 }
