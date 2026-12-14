@@ -218,7 +218,14 @@ allowlist, `max_tokens` limit, rate limit, prompt injection, jailbreak, PII.
 - **What is read**: the text the checks run on comes from
   - `messages` (chat completions), where a message's `content` is a string or
     an array of parts and only the `text` parts are read;
-  - `prompt` (legacy completions), a string or an array of strings;
+  - `prompt`: in legacy completions a string or an array of strings; in a
+    Responses request a stored prompt (`{"id", "version", "variables"}`),
+    whose `variables` are read, each a `user` message: a value is a string,
+    or a part read as the parts of `input` are. `variables` that are not an
+    object, or a value of another shape, make the body unreadable as a
+    malformed `input` does (a stored prompt does not make up for an `input`
+    that is not read, nor the other way round). The stored prompt's own text
+    is kept by the provider and is not seen here;
   - `input` (Responses API and embeddings): a string, an array of strings, or
     an array of items. Of an item, two fields are read:
     - `content` (a string or an array of parts) is read as a message of the
@@ -241,8 +248,7 @@ allowlist, `max_tokens` limit, rate limit, prompt injection, jailbreak, PII.
   `reasoning` item's `summary`, the `code` and `outputs` of a
   `code_interpreter_call`, the `queries` and `results` of a `file_search_call`,
   the `tools` of an `mcp_list_tools`. (The `tool_calls` of a chat message are
-  not read either.) Also not read: the `tools` of a request, and the `prompt`
-  of a Responses request (a stored prompt and its `variables`).
+  not read either.) Also not read: the `tools` of a request.
 
   An `input` of token ids (`[1, 2, 3]` or `[[1, 2], [3]]`, which embeddings
   accept) has no text to check and is not read: it is not an empty prompt. An
@@ -264,13 +270,14 @@ allowlist, `max_tokens` limit, rate limit, prompt injection, jailbreak, PII.
   and `0.` (172.16/12 is reported).
 - **Schema validation**: OpenAI chat completions, OpenAI legacy completions,
   OpenAI Responses and embeddings, and Anthropic messages. A body with
-  `messages` is validated as chat, else one with `input` or `instructions` as
-  Responses or embeddings, else one with `prompt` as a legacy completion. An
+  `messages` is validated as chat, else one with `input`, `instructions` or a
+  stored `prompt` (an object) as Responses or embeddings, else one with
+  `prompt` as a legacy completion. An
   OpenAI chat message needs a `content` (it may be `null`), except an assistant
   message with a non-empty `tool_calls` array, which may leave it out. A
   Responses or embeddings body needs a `model` and an `input` (or, without
-  `input`, a string `instructions`); `input` may be token ids, which are valid
-  but not read.
+  `input`, a string `instructions` or a stored `prompt`); `input` may be token
+  ids, which are valid but not read.
 - **Token estimate**: about four characters per token, over the messages and
   system prompt. Cost estimates use a fixed per-model price table in
   `src/lib.rs` and are rough.
