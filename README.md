@@ -233,7 +233,7 @@ allowlist, `max_tokens` limit, rate limit, prompt injection, jailbreak, PII.
     such field (an image, a file) has no text. A part that is not an object,
     or a text field that is neither a string nor `null`, makes the `input`
     unreadable;
-  - `instructions` (Responses API), read as the system prompt;
+  - `instructions` (Responses API), a string, read as the system prompt;
   - `system` (Anthropic).
 
   Not read: any field of an item other than `content` and `output`, such as
@@ -250,6 +250,7 @@ allowlist, `max_tokens` limit, rate limit, prompt injection, jailbreak, PII.
   read either. When a body has an `input` that is not read, the body is not
   read at all, unless `messages` or `prompt` can be read: those are read as
   they are, and `instructions` alone does not make up for the `input`. The
+  same holds for an `instructions` that is neither a string nor `null`. The
   limit compared with `max-tokens-per-request` is the larger of `max_tokens`
   and `max_output_tokens`; embeddings have neither.
 - **Prompt injection**: phrases such as "ignore previous instructions",
