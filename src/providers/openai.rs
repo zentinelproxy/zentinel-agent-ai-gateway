@@ -24,9 +24,8 @@ struct OpenAiRequest {
     prompt: Option<OpenAiPrompt>,
     // Responses API and embeddings; see `read_input`
     input: Option<Value>,
-    // Responses API: the system prompt
-    #[serde(default, deserialize_with = "deserialize_or_absent")]
-    instructions: Option<String>,
+    // Responses API: the system prompt; see `parse_request`
+    instructions: Option<Value>,
     // Responses API: the limit that `max_tokens` is for chat. A value that is
     // not a limit is read as absent, so that a body of another endpoint that
     // happens to carry the field stays readable.
@@ -255,8 +254,18 @@ pub fn parse_request(body: &str) -> Option<AiRequest> {
     // `instructions` is the system prompt. It is kept apart from `messages`, so
     // that a `system` or `developer` message in `input` does not replace it:
     // the checks read both.
-    let has_instructions = parsed.instructions.is_some();
-    if let Some(instructions) = parsed.instructions {
+    // `instructions` of another type than a string (or `null`, which is
+    // absent) cannot be read, and is treated as an unreadable `input` is: it
+    // makes the body unreadable unless `messages` or `prompt` was read, so
+    // that its text is not sent on as if the body had been checked.
+    let instructions = match parsed.instructions {
+        None => None,
+        Some(Value::String(instructions)) => Some(instructions),
+        Some(_) if !chat_or_prompt_read => return None,
+        Some(_) => None,
+    };
+    let has_instructions = instructions.is_some();
+    if let Some(instructions) = instructions {
         system_prompt = Some(instructions);
     }
 
@@ -633,15 +642,41 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_instructions_of_another_type_is_absent() {
-        for instructions in ["null", "5", r#"["Be terse."]"#, r#"{"text": "Be terse."}"#] {
-            let body = format!(
-                r#"{{"model": "gpt-4o", "instructions": {instructions}, "input": "Hello"}}"#
-            );
+    fn test_parse_null_instructions_is_absent() {
+        let body = r#"{"model": "gpt-4o", "instructions": null, "input": "Hello"}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(req.system_prompt, None);
+        assert_eq!(texts(&req), vec![("user", "Hello")]);
+    }
+
+    /// `instructions` of another type cannot be read, and a body read without
+    /// it would be taken as checked with its text unseen: the body is
+    /// unreadable, as with an `input` that cannot be read.
+    #[test]
+    fn test_parse_instructions_of_another_type_makes_the_body_unreadable() {
+        for instructions in ["5", "true", r#"["Be terse."]"#, r#"{"text": "Be terse."}"#] {
+            for rest in [r#""input": "Hello""#, r#""previous_response_id": "resp_1""#] {
+                let body =
+                    format!(r#"{{"model": "gpt-4o", "instructions": {instructions}, {rest}}}"#);
+                assert!(parse_request(&body).is_none(), "body was read: {body}");
+            }
+        }
+    }
+
+    /// Next to `messages` or `prompt` that were read, `instructions` of
+    /// another type is left out, as an `input` that cannot be read is.
+    #[test]
+    fn test_parse_instructions_of_another_type_leaves_chat_and_prompt_readable() {
+        for rest in [
+            r#""messages": [{"role": "user", "content": "Hello"}]"#,
+            r#""prompt": "Hello""#,
+        ] {
+            let body = format!(r#"{{"model": "gpt-4o", "instructions": ["Be terse."], {rest}}}"#);
 
             let req = parse_request(&body).unwrap();
-            assert_eq!(req.system_prompt, None, "instructions: {instructions}");
-            assert_eq!(texts(&req), vec![("user", "Hello")]);
+            assert_eq!(req.system_prompt, None, "{body}");
+            assert_eq!(texts(&req), vec![("user", "Hello")], "{body}");
         }
     }
 
