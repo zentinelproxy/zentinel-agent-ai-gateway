@@ -1,11 +1,20 @@
 //! OpenAI API request parsing.
+//!
+//! One parser reads the bodies of every OpenAI endpoint that takes text:
+//! chat completions (`messages`), legacy completions (`prompt`), and the
+//! Responses API and embeddings (`input`, and `instructions`).
 
-use super::{deserialize_max_tokens, deserialize_or_absent, AiProvider, AiRequest, Message};
+use super::{
+    deserialize_max_tokens, deserialize_or_absent, max_tokens_from_number, AiProvider, AiRequest,
+    Message,
+};
 use serde::Deserialize;
+use serde_json::Value;
 
-/// OpenAI chat completion request format
+/// OpenAI request format: chat completions, legacy completions, the Responses
+/// API and embeddings
 #[derive(Debug, Deserialize)]
-struct OpenAiChatRequest {
+struct OpenAiRequest {
     model: Option<String>,
     messages: Option<Vec<OpenAiMessage>>,
     #[serde(default, deserialize_with = "deserialize_max_tokens")]
@@ -13,6 +22,16 @@ struct OpenAiChatRequest {
     // Legacy completions API
     #[serde(default, deserialize_with = "deserialize_or_absent")]
     prompt: Option<OpenAiPrompt>,
+    // Responses API and embeddings; see `read_input`
+    input: Option<Value>,
+    // Responses API: the system prompt
+    #[serde(default, deserialize_with = "deserialize_or_absent")]
+    instructions: Option<String>,
+    // Responses API: the limit that `max_tokens` is for chat. A value that is
+    // not a limit is read as absent, so that a body of another endpoint that
+    // happens to carry the field stays readable.
+    #[serde(default, deserialize_with = "deserialize_or_absent")]
+    max_output_tokens: Option<serde_json::Number>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,9 +84,127 @@ impl OpenAiContent {
     }
 }
 
+/// The fields of a part that hold text. `text` is the text of an input or
+/// output part (and of a chat-style one), `refusal` an earlier assistant turn
+/// that the client sends back, and `stdout` and `stderr` the output of a shell
+/// call.
+const PART_TEXT_FIELDS: [&str; 4] = ["text", "refusal", "stdout", "stderr"];
+
+/// Text of a message `content` or a tool call `output`: a string, or an array
+/// of parts.
+///
+/// A part is read for the text fields it has (see [`PART_TEXT_FIELDS`]),
+/// whatever its `type` says or leaves out: a part of a type this parser has
+/// never heard of is read as well as one it knows, and a part with no text
+/// field (an image, a file) has nothing to read. `None` for another shape of
+/// value, a part that is not an object, or a text field that is neither a
+/// string nor `null`: the `content` or `output` is malformed.
+fn content_text(content: &Value) -> Option<String> {
+    match content {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => {
+            let mut texts = Vec::new();
+            for part in parts {
+                let part = part.as_object()?;
+                for field in PART_TEXT_FIELDS {
+                    match part.get(field) {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(text)) => texts.push(text.as_str()),
+                        Some(_) => return None,
+                    }
+                }
+            }
+            Some(texts.join(" "))
+        }
+        _ => None,
+    }
+}
+
+/// Read one object of an `input` array as messages. `None` when the item is
+/// malformed, which makes the whole `input` unreadable. The text of an item
+/// is read from two fields:
+///
+/// - `content`, as the message of the item's `role` (`user` when the item has
+///   no `role`). It is a string or an array of parts; a message item has one,
+///   and `null` or no `content` is empty. An item with a `role` and no
+///   `content` is an empty message, as in chat; an item with neither is no
+///   message.
+/// - `output`, as a `tool` message: the result of a tool call
+///   (`function_call_output`, `shell_call_output` and the like). A string or
+///   an array of parts is read; an `output` of another type (`null`, an
+///   object such as a screenshot) has no text to read.
+///
+/// An item with both is read as both. `role` is a string when present, as in
+/// chat.
+///
+/// The other fields of an item are not read, whatever the item's `type`: the
+/// arguments of a function or custom tool call, a reasoning summary, the code
+/// and logs of a code interpreter call, the queries and results of a file
+/// search, a tool listing. The `tool_calls` of a chat message are not read
+/// either.
+fn read_item(item: &Value) -> Option<Vec<Message>> {
+    let role = match item.get("role") {
+        None => None,
+        Some(role) => Some(role.as_str()?),
+    };
+
+    let mut messages = Vec::new();
+    match (item.get("content"), role) {
+        (None | Some(Value::Null), Some(role)) => messages.push(Message {
+            role: role.to_string(),
+            content: String::new(),
+        }),
+        (None | Some(Value::Null), None) => {}
+        (Some(content), role) => messages.push(Message {
+            role: role.unwrap_or("user").to_string(),
+            content: content_text(content)?,
+        }),
+    }
+
+    if let Some(output @ (Value::String(_) | Value::Array(_))) = item.get("output") {
+        messages.push(Message {
+            role: "tool".to_string(),
+            content: content_text(output)?,
+        });
+    }
+
+    Some(messages)
+}
+
+/// Read the `input` of a Responses API or embeddings body as messages.
+///
+/// `input` is a string, an array of strings, or an array of items; each string
+/// is a `user` message, as each element of a legacy `prompt` array is.
+/// An array of token ids (`[1, 2, 3]`, `[[1, 2], [3]]`) has no text to check,
+/// so it is not an empty prompt but unreadable: `None`, as is a number, an
+/// object, or an array that mixes shapes. The array is read whole or not at
+/// all, so that no part of it is left unseen. An empty array is readable and
+/// has no text, as an empty `prompt` array is.
+fn read_input(input: &Value) -> Option<Vec<Message>> {
+    let user = |text: &str| Message {
+        role: "user".to_string(),
+        content: text.to_string(),
+    };
+
+    match input {
+        Value::String(text) => Some(vec![user(text)]),
+        Value::Array(entries) if entries.iter().all(Value::is_string) => {
+            Some(entries.iter().filter_map(Value::as_str).map(user).collect())
+        }
+        Value::Array(entries) if entries.iter().all(Value::is_object) => {
+            let mut messages = Vec::new();
+            for entry in entries {
+                messages.extend(read_item(entry)?);
+            }
+            Some(messages)
+        }
+        _ => None,
+    }
+}
+
 /// Parse OpenAI-format request body
 pub fn parse_request(body: &str) -> Option<AiRequest> {
-    let parsed: OpenAiChatRequest = serde_json::from_str(body).ok()?;
+    let parsed: OpenAiRequest = serde_json::from_str(body).ok()?;
 
     let mut messages = Vec::new();
     let mut system_prompt = None;
@@ -102,16 +239,45 @@ pub fn parse_request(body: &str) -> Option<AiRequest> {
         None => {}
     }
 
-    // An empty prompt array has nothing to scan, but is still an AI request
-    if messages.is_empty() && !has_prompt {
+    // Handle the Responses API and embeddings format. An `input` that is
+    // there and cannot be read is no reason to read the rest of the body as
+    // checked: the body is unreadable, unless `messages` or `prompt` was read,
+    // which an `input` next to them does not take away (as a `prompt` of
+    // another type does not). `instructions` does not make up for it.
+    let chat_or_prompt_read = !messages.is_empty() || has_prompt;
+    let input = parsed.input.as_ref().and_then(read_input);
+    let has_input = input.is_some();
+    if parsed.input.is_some() && !has_input && !chat_or_prompt_read {
         return None;
     }
+    messages.extend(input.into_iter().flatten());
+
+    // `instructions` is the system prompt. It is kept apart from `messages`, so
+    // that a `system` or `developer` message in `input` does not replace it:
+    // the checks read both.
+    let has_instructions = parsed.instructions.is_some();
+    if let Some(instructions) = parsed.instructions {
+        system_prompt = Some(instructions);
+    }
+
+    // An empty prompt array or `input` has nothing to scan, but is still an
+    // AI request
+    if messages.is_empty() && !has_prompt && !has_input && !has_instructions {
+        return None;
+    }
+
+    // The limit of a Responses API body is `max_output_tokens`. When a body
+    // names both, the larger is compared with `max-tokens-per-request`.
+    let max_output_tokens = parsed
+        .max_output_tokens
+        .as_ref()
+        .and_then(max_tokens_from_number);
 
     Some(AiRequest {
         provider: AiProvider::OpenAI,
         model: parsed.model,
         messages,
-        max_tokens: parsed.max_tokens,
+        max_tokens: parsed.max_tokens.max(max_output_tokens),
         system_prompt,
     })
 }
@@ -355,6 +521,516 @@ mod tests {
         );
     }
 
+    /// Text of every message, as `(role, content)`.
+    fn texts(req: &AiRequest) -> Vec<(&str, &str)> {
+        req.messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn test_parse_input_string() {
+        let body = r#"{"model": "gpt-4o", "input": "Hello"}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(req.provider, AiProvider::OpenAI);
+        assert_eq!(req.model, Some("gpt-4o".to_string()));
+        assert_eq!(texts(&req), vec![("user", "Hello")]);
+        assert_eq!(req.system_prompt, None);
+        assert_eq!(req.max_tokens, None);
+    }
+
+    #[test]
+    fn test_parse_input_array_of_strings() {
+        let body = r#"{"model": "text-embedding-3-small", "input": ["First", "Second"]}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(texts(&req), vec![("user", "First"), ("user", "Second")]);
+    }
+
+    #[test]
+    fn test_parse_input_message_items() {
+        let body = r#"{
+            "model": "gpt-4o",
+            "input": [
+                {"role": "developer", "content": "Be terse."},
+                {"role": "user", "content": "Plain string."},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "First part."},
+                    {"type": "input_image", "image_url": "http://example.com/a.png"},
+                    {"type": "input_text", "text": "Second part."}
+                ]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "An earlier answer.", "annotations": []}
+                ]}
+            ]
+        }"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(
+            texts(&req),
+            vec![
+                ("developer", "Be terse."),
+                ("user", "Plain string."),
+                ("user", "First part. Second part."),
+                ("assistant", "An earlier answer."),
+            ]
+        );
+    }
+
+    /// A refusal is text of an earlier assistant turn that the client sends
+    /// back, as `output_text` is.
+    #[test]
+    fn test_parse_input_refusal_part_is_read() {
+        let body = r#"{"model": "gpt-4o", "input": [
+            {"type": "message", "role": "assistant", "content": [
+                {"type": "refusal", "refusal": "I cannot help with that."},
+                {"type": "output_text", "text": "Anything else?"}
+            ]},
+            {"role": "user", "content": "Hello"}
+        ]}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(
+            texts(&req),
+            vec![
+                ("assistant", "I cannot help with that. Anything else?"),
+                ("user", "Hello"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_input_item_with_null_or_missing_content() {
+        let body = r#"{"model": "gpt-4o", "input": [
+            {"role": "user", "content": null},
+            {"role": "user"}
+        ]}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(texts(&req), vec![("user", ""), ("user", "")]);
+    }
+
+    #[test]
+    fn test_parse_instructions_as_system_prompt() {
+        let body = r#"{"model": "gpt-4o", "instructions": "Answer in French.", "input": "Hello"}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(req.system_prompt, Some("Answer in French.".to_string()));
+        assert_eq!(texts(&req), vec![("user", "Hello")]);
+        assert_eq!(req.all_content(), vec!["Hello", "Answer in French."]);
+    }
+
+    #[test]
+    fn test_parse_instructions_without_input() {
+        let body =
+            r#"{"model": "gpt-4o", "previous_response_id": "resp_1", "instructions": "Be terse."}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(req.system_prompt, Some("Be terse.".to_string()));
+        assert!(req.messages.is_empty());
+    }
+
+    #[test]
+    fn test_parse_instructions_of_another_type_is_absent() {
+        for instructions in ["null", "5", r#"["Be terse."]"#, r#"{"text": "Be terse."}"#] {
+            let body = format!(
+                r#"{{"model": "gpt-4o", "instructions": {instructions}, "input": "Hello"}}"#
+            );
+
+            let req = parse_request(&body).unwrap();
+            assert_eq!(req.system_prompt, None, "instructions: {instructions}");
+            assert_eq!(texts(&req), vec![("user", "Hello")]);
+        }
+    }
+
+    #[test]
+    fn test_parse_input_tool_output_is_read_as_a_tool_message() {
+        let body = r#"{"model": "gpt-4o", "input": [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather",
+             "arguments": "{\"city\":\"Paris\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
+            {"type": "custom_tool_call_output", "call_id": "call_2", "output": [
+                {"type": "input_text", "text": "Windy"},
+                {"type": "input_image", "image_url": "http://example.com/a.png"}
+            ]}
+        ]}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(
+            texts(&req),
+            vec![
+                ("user", "What is the weather in Paris?"),
+                ("tool", "Sunny"),
+                ("tool", "Windy"),
+            ]
+        );
+    }
+
+    /// The text of an item that is read lives in `content` and `output`. Items
+    /// of kinds that keep their text elsewhere (call arguments, a reasoning
+    /// summary, code and its logs, search queries and results, tool
+    /// descriptions) are skipped; the body is still an AI request.
+    #[test]
+    fn test_parse_input_items_of_kinds_that_are_not_read_are_skipped() {
+        let body = r#"{"model": "gpt-4o", "input": [
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Thinking"}],
+             "encrypted_content": "abc"},
+            {"type": "item_reference", "id": "msg_1"},
+            {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{\"q\": \"text\"}"},
+            {"type": "custom_tool_call", "call_id": "call_2", "name": "g", "input": "text"},
+            {"type": "computer_call_output", "call_id": "call_3",
+             "output": {"type": "computer_screenshot", "image_url": "http://example.com/s.png"}},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+            {"type": "code_interpreter_call", "id": "ci_1", "code": "print('text')",
+             "outputs": [{"type": "logs", "logs": "text"}]},
+            {"type": "file_search_call", "id": "fs_1", "queries": ["text"],
+             "results": [{"file_id": "f", "text": "text"}]},
+            {"type": "mcp_list_tools", "id": "ml_1", "tools": [{"name": "t", "description": "text"}]},
+            {"type": "some_future_item", "payload": {"anything": ["goes"]}},
+            {"type": "message", "content": null},
+            {"type": "function_call_output", "call_id": "call_4", "output": null}
+        ]}"#;
+
+        let req = parse_request(body).unwrap();
+        assert!(req.messages.is_empty());
+        assert_eq!(req.model, Some("gpt-4o".to_string()));
+    }
+
+    /// A part is read for the text it holds, whatever its `type` says or
+    /// leaves out.
+    #[test]
+    fn test_parse_input_parts_are_read_by_their_text_fields() {
+        let body = r#"{"model": "gpt-4o", "input": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "Chat part."},
+                {"type": "input_image", "text": "Alt text.", "image_url": "http://example.com/a.png"},
+                {"text": "No type."},
+                {"type": "some_future_part", "refusal": "Declined."},
+                {"type": "input_file", "file_id": "file-1"},
+                {"type": "input_text"},
+                {"type": "input_text", "text": null}
+            ]}
+        ]}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(
+            texts(&req),
+            vec![("user", "Chat part. Alt text. No type. Declined.")]
+        );
+    }
+
+    #[test]
+    fn test_parse_input_output_with_a_part_that_has_no_type_is_read() {
+        let body = r#"{"model": "gpt-4o", "input": [
+            {"type": "function_call_output", "call_id": "call_1", "output": [
+                {"type": "input_text", "text": "First."},
+                {"oops": 1},
+                {"text": "Second."}
+            ]}
+        ]}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(texts(&req), vec![("tool", "First. Second.")]);
+    }
+
+    /// The output of a shell call is an array of parts that hold `stdout` and
+    /// `stderr`, with no `type`.
+    #[test]
+    fn test_parse_input_shell_call_output_is_read() {
+        let body = r#"{"model": "gpt-4o", "input": [
+            {"type": "shell_call_output", "call_id": "call_1", "output": [
+                {"stdout": "out one", "stderr": "err one", "outcome": {"type": "exit", "exit_code": 1}},
+                {"stdout": "out two", "stderr": null, "outcome": {"type": "timeout"}}
+            ]},
+            {"type": "local_shell_call_output", "call_id": "call_2", "output": "plain output"}
+        ]}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(
+            texts(&req),
+            vec![
+                ("tool", "out one err one out two"),
+                ("tool", "plain output")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_input_item_with_a_role_and_an_output_reads_both() {
+        let body = r#"{"model": "gpt-4o", "input": [
+            {"type": "function_call_output", "role": "user", "call_id": "call_1",
+             "content": "From content.", "output": "From output."},
+            {"type": "function_call_output", "role": "assistant", "call_id": "call_2",
+             "output": [{"type": "input_text", "text": "Only output."}]}
+        ]}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(
+            texts(&req),
+            vec![
+                ("user", "From content."),
+                ("tool", "From output."),
+                ("assistant", ""),
+                ("tool", "Only output."),
+            ]
+        );
+    }
+
+    /// An item with a `content` and no `role` is read as a `user` message.
+    #[test]
+    fn test_parse_input_item_without_a_role_is_read_as_user() {
+        let body = r#"{"model": "gpt-4o", "input": [
+            {"type": "message", "content": "A string."},
+            {"type": "message", "content": [{"type": "input_text", "text": "Some parts."}]},
+            {"type": "reasoning", "id": "rs_1", "content": [{"type": "reasoning_text", "text": "Thoughts."}]},
+            {"content": ""}
+        ]}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(
+            texts(&req),
+            vec![
+                ("user", "A string."),
+                ("user", "Some parts."),
+                ("user", "Thoughts."),
+                ("user", ""),
+            ]
+        );
+    }
+
+    /// A text field that is not a string, or a part that is not an object, is
+    /// a `content` or `output` that is malformed: the body is not read.
+    #[test]
+    fn test_parse_input_malformed_content_and_output_are_unreadable() {
+        let bodies = [
+            r#"{"model": "gpt-4o", "input": [{"type": "function_call_output", "output": [{"type": "input_text", "text": 5}]}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"type": "function_call_output", "output": [{"text": {"a": 1}}]}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"type": "shell_call_output", "output": [{"stdout": 5}]}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"type": "shell_call_output", "output": [{"stderr": ["x"]}]}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"type": "function_call_output", "output": ["text"]}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"type": "function_call_output", "output": [null]}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"type": "message", "content": 5}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"type": "message", "content": {"text": "Hi"}}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"type": "message", "content": true}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"role": "user", "content": [{"refusal": 5}]}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"role": "user", "content": [5]}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"role": null, "content": "Hi"}]}"#,
+        ];
+
+        for body in bodies {
+            assert!(parse_request(body).is_none(), "body was read: {body}");
+        }
+    }
+
+    /// An `output` that is not a string or an array has no text to read.
+    #[test]
+    fn test_parse_input_output_of_another_type_is_not_read() {
+        for output in ["null", "5", "true", r#"{"type": "computer_screenshot"}"#] {
+            let body = format!(
+                r#"{{"model": "gpt-4o", "input": [{{"type": "function_call_output", "output": {output}}}, {{"role": "user", "content": "Hi"}}]}}"#
+            );
+
+            let req = parse_request(&body).unwrap();
+            assert_eq!(texts(&req), vec![("user", "Hi")], "output: {output}");
+        }
+    }
+
+    #[test]
+    fn test_parse_empty_input_array() {
+        let body = r#"{"model": "gpt-4o", "input": []}"#;
+
+        let req = parse_request(body).unwrap();
+        assert!(req.messages.is_empty());
+        assert_eq!(req.model, Some("gpt-4o".to_string()));
+    }
+
+    #[test]
+    fn test_parse_max_output_tokens() {
+        let read = |field: &str| {
+            parse_request(&format!(
+                r#"{{"model": "gpt-4o", "input": "Hello", "max_output_tokens": {field}}}"#
+            ))
+            .unwrap()
+            .max_tokens
+        };
+
+        assert_eq!(read("100"), Some(100));
+        assert_eq!(read("100.0"), Some(100));
+        assert_eq!(read("5000000000"), Some(u32::MAX));
+        // A value the API refuses is read as absent, not as an unreadable body.
+        for junk in ["null", "-1", "1.5", r#""100""#, "[1]"] {
+            assert_eq!(read(junk), None, "max_output_tokens: {junk}");
+        }
+    }
+
+    #[test]
+    fn test_parse_the_larger_of_max_tokens_and_max_output_tokens() {
+        let body =
+            r#"{"model": "gpt-4o", "input": "Hello", "max_tokens": 10, "max_output_tokens": 500}"#;
+        assert_eq!(parse_request(body).unwrap().max_tokens, Some(500));
+
+        let body =
+            r#"{"model": "gpt-4o", "input": "Hello", "max_tokens": 900, "max_output_tokens": 500}"#;
+        assert_eq!(parse_request(body).unwrap().max_tokens, Some(900));
+    }
+
+    #[test]
+    fn test_parse_max_output_tokens_of_another_type_leaves_a_chat_body_readable() {
+        let body = r#"{
+            "model": "gpt-4",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 50,
+            "max_output_tokens": "lots"
+        }"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(req.max_tokens, Some(50));
+    }
+
+    /// Token ids carry no text to check. They are unreadable, not an empty
+    /// prompt.
+    #[test]
+    fn test_parse_input_of_token_ids_is_unreadable() {
+        let bodies = [
+            r#"{"model": "text-embedding-3-small", "input": [1, 2, 3]}"#,
+            r#"{"model": "text-embedding-3-small", "input": [[1, 2], [3]]}"#,
+            r#"{"model": "text-embedding-3-small", "input": [[]]}"#,
+            r#"{"model": "gpt-3.5-turbo-instruct", "prompt": [1, 2, 3]}"#,
+            r#"{"model": "gpt-3.5-turbo-instruct", "prompt": [[1, 2], [3]]}"#,
+        ];
+
+        for body in bodies {
+            assert!(parse_request(body).is_none(), "body was read: {body}");
+        }
+    }
+
+    /// A body that mixes shapes is read whole or not at all: the text of
+    /// the readable part is not scanned while the rest goes unseen.
+    #[test]
+    fn test_parse_input_of_mixed_shapes_is_unreadable() {
+        let bodies = [
+            r#"{"model": "gpt-4o", "input": ["Hello", 5]}"#,
+            r#"{"model": "gpt-4o", "input": [5, "Hello"]}"#,
+            r#"{"model": "gpt-4o", "input": ["Hello", [1, 2]]}"#,
+            r#"{"model": "gpt-4o", "input": ["Hello", {"role": "user", "content": "Hi"}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"role": "user", "content": "Hi"}, "Hello"]}"#,
+            r#"{"model": "gpt-4o", "input": [{"role": "user", "content": "Hi"}, 5]}"#,
+            r#"{"model": "gpt-4o", "input": [["Hello"]]}"#,
+        ];
+
+        for body in bodies {
+            assert!(parse_request(body).is_none(), "body was read: {body}");
+        }
+    }
+
+    #[test]
+    fn test_parse_input_of_another_type_is_unreadable() {
+        for input in ["5", "true", "null", r#"{"role": "user", "content": "Hi"}"#] {
+            let body = format!(r#"{{"model": "gpt-4o", "input": {input}}}"#);
+            assert!(parse_request(&body).is_none(), "body was read: {body}");
+        }
+    }
+
+    /// A message item is as strict as a chat message: a role that is not a
+    /// string, or content of an unknown shape, makes the body unreadable.
+    #[test]
+    fn test_parse_malformed_message_items_are_unreadable() {
+        let bodies = [
+            r#"{"model": "gpt-4o", "input": [{"role": 5, "content": "Hi"}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"role": "user", "content": 5}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"role": "user", "content": {"type": "input_text", "text": "Hi"}}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"role": "user", "content": ["Hi"]}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"role": "user", "content": [{"type": "input_text", "text": 5}]}]}"#,
+            r#"{"model": "gpt-4o", "input": [{"role": "assistant", "content": [{"type": "refusal", "refusal": 5}]}]}"#,
+        ];
+
+        for body in bodies {
+            assert!(parse_request(body).is_none(), "body was read: {body}");
+        }
+    }
+
+    /// An `input` that cannot be read makes the body unreadable, unless
+    /// `messages` or `prompt` can be read. `instructions` alone does not make
+    /// up for it: the body would be taken as checked with its `input` unseen.
+    #[test]
+    fn test_parse_unreadable_input_makes_a_body_with_instructions_unreadable() {
+        let inputs = [
+            "[1, 2, 3]",
+            "[[1, 2], [3]]",
+            r#"["Hi", 5]"#,
+            r#"[{"role": "user", "content": "Hi"}, 5]"#,
+            r#"[{"role": "user", "content": 5}]"#,
+            "5",
+            r#"{"role": "user", "content": "Hi"}"#,
+        ];
+
+        for input in inputs {
+            let body =
+                format!(r#"{{"model": "gpt-4o", "instructions": "Be brief.", "input": {input}}}"#);
+            assert!(parse_request(&body).is_none(), "body was read: {body}");
+        }
+    }
+
+    /// `input` that is `null` is absent, so `instructions` is read alone.
+    #[test]
+    fn test_parse_null_input_leaves_instructions_readable() {
+        let body = r#"{"model": "gpt-4o", "instructions": "Be brief.", "input": null}"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(req.system_prompt, Some("Be brief.".to_string()));
+    }
+
+    #[test]
+    fn test_parse_unreadable_input_leaves_a_prompt_readable() {
+        for prompt in [r#""Say hello""#, r#"["Say hello", "Say goodbye"]"#, "[]"] {
+            let body = format!(
+                r#"{{"model": "gpt-3.5-turbo-instruct", "prompt": {prompt}, "input": [1, 2, 3]}}"#
+            );
+
+            assert!(parse_request(&body).is_some(), "body was not read: {body}");
+        }
+    }
+
+    #[test]
+    fn test_parse_unreadable_input_makes_a_body_with_empty_messages_unreadable() {
+        let body = r#"{"model": "gpt-4", "messages": [], "input": [1, 2, 3]}"#;
+
+        assert!(parse_request(body).is_none());
+    }
+
+    /// An `input` that cannot be read leaves a chat body as it was, as a
+    /// `prompt` of another type does.
+    #[test]
+    fn test_parse_unreadable_input_leaves_a_chat_body_readable() {
+        for input in ["5", "[1, 2, 3]", r#"["Hi", 5]"#, "null"] {
+            let body = format!(
+                r#"{{"model": "gpt-4", "messages": [{{"role": "user", "content": "Hello"}}], "input": {input}}}"#
+            );
+
+            let req = parse_request(&body).unwrap();
+            assert_eq!(texts(&req), vec![("user", "Hello")], "input: {input}");
+        }
+    }
+
+    /// `input` next to `messages` is read as well, as `prompt` is.
+    #[test]
+    fn test_parse_input_next_to_messages_is_read_too() {
+        let body = r#"{
+            "model": "gpt-4",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "input": "Trailing input"
+        }"#;
+
+        let req = parse_request(body).unwrap();
+        assert_eq!(
+            texts(&req),
+            vec![("user", "Hello"), ("user", "Trailing input")]
+        );
+    }
+
     #[test]
     fn test_unreadable_bodies_stay_unreadable() {
         let bodies = [
@@ -362,7 +1038,6 @@ mod tests {
             "[]",
             r#"{"model": "gpt-4"}"#,
             r#"{"model": "gpt-4", "messages": []}"#,
-            r#"{"model": "gpt-4", "input": "Hello"}"#,
             r#"{"model": "gpt-4", "messages": [{"role": "user", "content": 5}]}"#,
             r#"{"model": "gpt-4", "messages": [{"content": "Hello"}]}"#,
             r#"{"model": "gpt-4", "prompt": 5}"#,
