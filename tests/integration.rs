@@ -586,6 +586,44 @@ async fn test_model_partial_match_allowed() {
     handle.abort();
 }
 
+/// A model name that is only part of an allowed name, or empty, is not in the
+/// list (#16).
+#[tokio::test]
+async fn test_model_that_is_part_of_an_allowed_name_blocked() {
+    let config = AiGatewayConfig {
+        allowed_models: vec!["gpt-4o".to_string()],
+        ..Default::default()
+    };
+    let (mut client, handle) = start_agent(config).await;
+
+    for (i, model) in ["", "4o", "gpt"].into_iter().enumerate() {
+        let body = openai_request(model, &[("user", "Hello")]);
+        let response = send_request(
+            &mut client,
+            &format!("test-16-part-{i}"),
+            "/v1/chat/completions",
+            &body,
+            HashMap::new(),
+        )
+        .await;
+
+        assert!(
+            matches!(response.decision, Decision::Block { status: 403, .. }),
+            "model {model:?}: {:?}",
+            response.decision
+        );
+        assert!(
+            response
+                .audit
+                .reason_codes
+                .contains(&"MODEL_NOT_ALLOWED".to_string()),
+            "model {model:?}"
+        );
+    }
+    client.close().await.unwrap();
+    handle.abort();
+}
+
 // ============================================================================
 // Token Limit Tests
 // ============================================================================
