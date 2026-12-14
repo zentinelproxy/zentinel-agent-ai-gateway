@@ -145,7 +145,7 @@ block in the Zentinel configuration can override them; see
 | `--pii-detection` | `true` | PII detection. Env `PII_DETECTION`. |
 | `--pii-action` | `log` | `block`, `redact` or `log`. `redact` masks the PII in the request body before it is forwarded (see [PII redaction](#pii-redaction)). Env `PII_ACTION`. |
 | `--schema-validation` | `false` | Validate the body against the provider's request schema. Env `SCHEMA_VALIDATION`. |
-| `--allowed-models` | empty (all) | Comma-separated model allowlist. Matching is by substring in either direction, so `gpt-4` also allows `gpt-4o`. Env `ALLOWED_MODELS`. |
+| `--allowed-models` | empty (all) | Comma-separated model allowlist. A model is allowed when its name contains a listed name, so `gpt-4` also allows `gpt-4o`. A name that is only part of a listed name (`gpt` for `gpt-4o`) and an empty `model` are refused; a body without `model` (Azure OpenAI) is not checked. Env `ALLOWED_MODELS`. |
 | `--max-tokens` | `0` (no limit) | Block requests whose `max_tokens` or `max_output_tokens` field exceeds this. Requests without the field pass. Env `MAX_TOKENS`. |
 | `--add-cost-headers` | `true` | Add `X-AI-Gateway-Cost-Estimated`. Env `ADD_COST_HEADERS`. |
 | `--block-mode` | `true` | Block on prompt injection, jailbreak, PII (with `block`) and schema errors. `false` logs and tags only. Env `BLOCK_MODE`. |

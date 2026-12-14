@@ -646,10 +646,7 @@ impl AiGatewayAgent {
         // Check model allowlist
         if !config.allowed_models.is_empty() {
             if let Some(ref model) = request.model {
-                let model_allowed = config
-                    .allowed_models
-                    .iter()
-                    .any(|allowed| model.contains(allowed) || allowed.contains(model));
+                let model_allowed = model_is_allowed(&config.allowed_models, model);
 
                 if !model_allowed {
                     blocked = true;
@@ -1068,6 +1065,19 @@ fn estimate_cost(provider: &AiProvider, model: Option<&str>, tokens: u32) -> f64
     (tokens as f64 / 1000.0) * cost_per_1k
 }
 
+/// Whether `model` is allowed by `allowed-models`: it contains one of the
+/// listed names, so `gpt-4` also allows `gpt-4o`. A model name that is only
+/// part of a listed name is not allowed (`4o` or `gpt` by `gpt-4o`), nor is an
+/// empty one, which is part of every name. A body without `model` (as Azure
+/// OpenAI sends, with the deployment in the path) is not checked; that is up
+/// to the caller.
+fn model_is_allowed(allowed_models: &[String], model: &str) -> bool {
+    !model.is_empty()
+        && allowed_models
+            .iter()
+            .any(|allowed| model.contains(allowed.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,6 +1115,30 @@ mod tests {
         // GPT-3.5
         let cost = estimate_cost(&AiProvider::OpenAI, Some("gpt-3.5-turbo"), tokens);
         assert!((cost - 0.0005).abs() < 0.0001);
+    }
+
+    #[test]
+    fn model_is_allowed_by_a_name_it_contains() {
+        let allowed = vec!["gpt-4o".to_string(), "claude-3".to_string()];
+        for model in [
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4o-2024-08-06",
+            "claude-3-5-sonnet",
+        ] {
+            assert!(model_is_allowed(&allowed, model), "{model}");
+        }
+    }
+
+    /// A name that is only part of an allowed name, or empty, used to pass
+    /// (#16): an upstream that resolves aliases or prefixes may serve it with
+    /// a model the list was meant to keep out.
+    #[test]
+    fn model_is_not_allowed_by_a_name_it_is_part_of() {
+        let allowed = vec!["gpt-4o".to_string()];
+        for model in ["", "4o", "gpt", "o", "gpt-4", "claude-3"] {
+            assert!(!model_is_allowed(&allowed, model), "{model:?}");
+        }
     }
 
     /// Settings as if started with non-default flags.
