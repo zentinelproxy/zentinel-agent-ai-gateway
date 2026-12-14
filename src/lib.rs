@@ -81,9 +81,11 @@ pub struct AiGatewayConfigJson {
     pub add_cost_headers: Option<bool>,
     /// Allowed models: one string (comma-separated) or a list of strings
     pub allowed_models: Option<StringOrList>,
-    /// Block mode (false = detect-only, log but don't block)
+    /// Block mode (false = detect-only, log but don't block; a body the agent
+    /// cannot read is refused all the same)
     pub block_mode: Option<bool>,
-    /// Fail open on errors
+    /// Allow a body that is not valid UTF-8, or that the agent cannot read as
+    /// an AI request, instead of refusing it with 400
     pub fail_open: Option<bool>,
     /// Rate limit: requests per minute per client (0 = unlimited)
     pub rate_limit_requests: Option<u32>,
@@ -257,9 +259,11 @@ pub struct AiGatewayConfig {
     pub add_cost_headers: bool,
     /// Allowed models (empty = allow all)
     pub allowed_models: Vec<String>,
-    /// Block mode (false = detect-only, log but don't block)
+    /// Block mode (false = detect-only, log but don't block; a body the agent
+    /// cannot read is refused all the same)
     pub block_mode: bool,
-    /// Fail open on errors
+    /// Allow a body that is not valid UTF-8, or that the agent cannot read as
+    /// an AI request, instead of refusing it with 400
     pub fail_open: bool,
     /// Rate limit: requests per minute per client (0 = unlimited)
     pub rate_limit_requests: u32,
@@ -298,6 +302,10 @@ struct RequestState {
     last_chunk_index: u32,
     /// Client IP for rate limiting
     client_ip: String,
+    /// Whether a body chunk could not be decoded from base64 and was left out.
+    /// The body is then not whole, so it is not read, whatever the other
+    /// chunks hold (see `unrecognized_format_response`).
+    undecodable_chunk: bool,
 }
 
 /// AI Gateway Agent
@@ -403,6 +411,19 @@ impl AiGatewayAgent {
         // Get config snapshot for this request
         let config = self.config.read().await.clone();
 
+        // A chunk that could not be decoded was left out of the body: what is
+        // left is not the body the client sent, and is not read. This is not
+        // the empty body that is allowed: the body was not empty.
+        if state.undecodable_chunk {
+            warn!(
+                provider = state.provider.as_str(),
+                decoded_chunks = state.body_chunks.len(),
+                fail_open = config.fail_open,
+                "Request body chunk is not valid base64"
+            );
+            return unrecognized_format_response(&config);
+        }
+
         // Combine body chunks
         let full_body: Vec<u8> = state.body_chunks.iter().flatten().copied().collect();
         let body_str = match String::from_utf8(full_body) {
@@ -457,17 +478,11 @@ impl AiGatewayAgent {
             }
         }
 
-        // Parse the AI request
+        // Parse the AI request. A body that is not read is not checked, so it
+        // follows `fail-open`, as a body that is not valid UTF-8 does.
         let ai_request = match providers::parse_request(state.provider, &body_str) {
             Some(req) => req,
-            None => {
-                // Not a recognized AI request format - allow it through
-                debug!("Not a recognized AI request format");
-                return AgentResponse::default_allow().with_audit(AuditMetadata {
-                    tags: vec!["ai-gateway".to_string()],
-                    ..Default::default()
-                });
-            }
+            None => return unreadable_body_response(&config, state.provider, &body_str),
         };
 
         // Build response with checks
@@ -993,6 +1008,7 @@ impl AgentHandlerV2 for AiGatewayAgent {
                 body_chunks: Vec::new(),
                 last_chunk_index: 0,
                 client_ip: event.metadata.client_ip.clone(),
+                undecodable_chunk: false,
             },
         );
 
@@ -1010,9 +1026,12 @@ impl AgentHandlerV2 for AiGatewayAgent {
             }
         };
 
-        // Decode and accumulate body chunk
-        if let Ok(decoded) = BASE64.decode(&event.data) {
-            state.body_chunks.push(decoded);
+        // Decode and accumulate body chunk. One that cannot be decoded is not
+        // dropped quietly: the body is marked, and `process_body` answers for
+        // it. The data is not logged.
+        match BASE64.decode(&event.data) {
+            Ok(decoded) => state.body_chunks.push(decoded),
+            Err(_) => state.undecodable_chunk = true,
         }
         state.last_chunk_index = event.chunk_index;
 
@@ -1044,6 +1063,67 @@ impl AgentHandlerV2 for AiGatewayAgent {
         }
 
         AgentResponse::default_allow()
+    }
+}
+
+/// The answer for a body that is valid UTF-8 and that the agent cannot read as
+/// an AI request: not JSON, JSON of another shape, token ids, a malformed
+/// `input`, `instructions` or stored prompt `variables`. See
+/// `unrecognized_format_response` for what it is.
+///
+/// A body of no bytes is not an AI request that could not be read, and is
+/// allowed with the `ai-gateway` tag alone, whatever `fail-open` says. The
+/// body's content is never logged.
+fn unreadable_body_response(
+    config: &AiGatewayConfig,
+    provider: AiProvider,
+    body: &str,
+) -> AgentResponse {
+    if body.is_empty() {
+        debug!("Empty request body");
+        return AgentResponse::default_allow().with_audit(AuditMetadata {
+            tags: vec!["ai-gateway".to_string()],
+            ..Default::default()
+        });
+    }
+
+    warn!(
+        provider = provider.as_str(),
+        body_bytes = body.len(),
+        fail_open = config.fail_open,
+        "Request body is not a recognized AI request format"
+    );
+    unrecognized_format_response(config)
+}
+
+/// The answer for a body the agent cannot read, which was therefore not
+/// checked. It is not let through unless `fail-open` is set, as for a body
+/// that is not valid UTF-8:
+///
+/// - `fail-open` off: 400 `Unrecognized request format`, tags `ai-gateway`,
+///   `blocked` and `unrecognized-format`, reason code `UNRECOGNIZED_FORMAT`.
+///   `block-mode` does not change this: it only turns detections into tags.
+/// - `fail-open` on: allowed, with tags `ai-gateway` and `unrecognized-format`
+///   and the same reason code.
+fn unrecognized_format_response(config: &AiGatewayConfig) -> AgentResponse {
+    if config.fail_open {
+        AgentResponse::default_allow().with_audit(AuditMetadata {
+            tags: vec!["ai-gateway".to_string(), "unrecognized-format".to_string()],
+            reason_codes: vec!["UNRECOGNIZED_FORMAT".to_string()],
+            ..Default::default()
+        })
+    } else {
+        AgentResponse::block(400, Some("Unrecognized request format".to_string())).with_audit(
+            AuditMetadata {
+                tags: vec![
+                    "ai-gateway".to_string(),
+                    "blocked".to_string(),
+                    "unrecognized-format".to_string(),
+                ],
+                reason_codes: vec!["UNRECOGNIZED_FORMAT".to_string()],
+                ..Default::default()
+            },
+        )
     }
 }
 
