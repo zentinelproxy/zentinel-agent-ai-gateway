@@ -413,14 +413,26 @@ impl AiGatewayAgent {
 
         // A chunk that could not be decoded was left out of the body: what is
         // left is not the body the client sent, and is not read. This is not
-        // the empty body that is allowed: the body was not empty.
+        // the empty body that is allowed: the body was not empty. Logged as
+        // `unreadable_body_response` logs.
         if state.undecodable_chunk {
-            warn!(
-                provider = state.provider.as_str(),
-                decoded_chunks = state.body_chunks.len(),
-                fail_open = config.fail_open,
-                "Request body chunk is not valid base64"
-            );
+            let provider = state.provider.as_str();
+            let decoded_chunks = state.body_chunks.len();
+            if config.fail_open {
+                info!(
+                    provider,
+                    decoded_chunks,
+                    fail_open = true,
+                    "Request body chunk is not valid base64"
+                );
+            } else {
+                warn!(
+                    provider,
+                    decoded_chunks,
+                    fail_open = false,
+                    "Request body chunk is not valid base64"
+                );
+            }
             return unrecognized_format_response(&config);
         }
 
@@ -1072,8 +1084,11 @@ impl AgentHandlerV2 for AiGatewayAgent {
 /// `unrecognized_format_response` for what it is.
 ///
 /// A body of no bytes is not an AI request that could not be read, and is
-/// allowed with the `ai-gateway` tag alone, whatever `fail-open` says. The
-/// body's content is never logged.
+/// allowed with the `ai-gateway` tag alone, whatever `fail-open` says.
+///
+/// Each body is logged with its size and provider, never its content: at
+/// `warn` when it is refused, at `info` when `fail-open` lets it through (the
+/// operator chose that, and the audit tag records each one).
 fn unreadable_body_response(
     config: &AiGatewayConfig,
     provider: AiProvider,
@@ -1087,12 +1102,23 @@ fn unreadable_body_response(
         });
     }
 
-    warn!(
-        provider = provider.as_str(),
-        body_bytes = body.len(),
-        fail_open = config.fail_open,
-        "Request body is not a recognized AI request format"
-    );
+    let provider = provider.as_str();
+    let body_bytes = body.len();
+    if config.fail_open {
+        info!(
+            provider,
+            body_bytes,
+            fail_open = true,
+            "Request body is not a recognized AI request format"
+        );
+    } else {
+        warn!(
+            provider,
+            body_bytes,
+            fail_open = false,
+            "Request body is not a recognized AI request format"
+        );
+    }
     unrecognized_format_response(config)
 }
 

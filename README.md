@@ -366,7 +366,8 @@ does not make a body unreadable; the body is read and the field is left out.
 | `true` | the body is allowed, untouched: no check runs, no `X-AI-Gateway-*` header is set, and it does not count against the rate limits | `ai-gateway`, `unrecognized-format` | `UNRECOGNIZED_FORMAT` |
 
 Both outcomes are tagged, so they show up in the audit log either way. The agent
-logs a warning for each, without the body.
+logs each one, without the body: a warning when it is refused, and an `info`
+line when `fail-open` lets it through.
 
 - `block-mode` does not change this: with `--block-mode` off the body is refused
   all the same, as a body that is not valid UTF-8 is. Only `fail-open` lets one
