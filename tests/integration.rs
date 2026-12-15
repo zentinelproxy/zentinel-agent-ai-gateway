@@ -2681,16 +2681,41 @@ const TOKEN_ID_BODIES: [(&str, &str, &str); 7] = [
     ),
 ];
 
-/// Token ids carry no text, so the body is not read: it passes untouched,
-/// with none of the headers a read body gets, and is not counted. Each check
-/// that would apply to a read body is on, to show that none runs.
+/// Token ids carry no text to check, so they are not read, and an unread body
+/// follows `fail-open` (see the section on unreadable bodies below): by
+/// default it is refused with 400, and each check that would apply to a read
+/// body is skipped.
 #[tokio::test]
-async fn test_token_id_input_is_not_read() {
+async fn test_token_id_input_is_refused_by_default() {
+    let (mut client, handle) = start_agent(AiGatewayConfig::default()).await;
+
+    for (i, (what, uri, body)) in TOKEN_ID_BODIES.iter().enumerate() {
+        let response = send_request(
+            &mut client,
+            &format!("test-input-14-{i}"),
+            uri,
+            body,
+            HashMap::new(),
+        )
+        .await;
+        assert_unrecognized_refused(&response, what);
+    }
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// With `fail-open`, a body of token ids passes untouched, with none of the
+/// headers a read body gets, and is not counted. Each check that would apply
+/// to a read body is on, to show that none runs.
+#[tokio::test]
+async fn test_token_id_input_passes_with_fail_open() {
     let config = AiGatewayConfig {
         allowed_models: vec!["gpt-5".to_string()],
         max_tokens_per_request: Some(1),
         pii_action: PiiAction::Block,
         rate_limit_requests: 1,
+        fail_open: true,
         ..Default::default()
     };
     let (mut client, handle) = start_agent(config).await;
@@ -2706,22 +2731,7 @@ async fn test_token_id_input_is_not_read() {
                 HashMap::new(),
             )
             .await;
-            assert!(
-                matches!(response.decision, Decision::Allow),
-                "{what}: {:?}",
-                response.decision
-            );
-            assert!(
-                response.request_headers.is_empty() && response.response_headers.is_empty(),
-                "{what}: headers were set"
-            );
-            assert!(response.request_body_mutation.is_none(), "{what}");
-            assert_eq!(
-                response.audit.tags,
-                vec!["ai-gateway".to_string()],
-                "{what}"
-            );
-            assert!(response.audit.reason_codes.is_empty(), "{what}");
+            assert_unrecognized_allowed(&response, what);
         }
     }
 
@@ -2767,11 +2777,10 @@ async fn test_schema_validation_accepts_responses_and_embeddings_bodies() {
 }
 
 /// Token ids are valid input for the API, so the schema lets them through;
-/// the body is then not read, as without schema validation.
+/// the body is then not read, and follows `fail-open` as it does without
+/// schema validation: the answer is not a schema error.
 #[tokio::test]
 async fn test_schema_validation_lets_token_id_input_through() {
-    let (mut client, handle) = start_agent(schema_block_config()).await;
-
     let bodies = [
         (
             "embeddings: ids",
@@ -2795,6 +2804,8 @@ async fn test_schema_validation_lets_token_id_input_through() {
         ),
     ];
 
+    // Refused as unreadable by default, and not with a schema error
+    let (mut client, handle) = start_agent(schema_block_config()).await;
     for (i, (what, uri, body)) in bodies.iter().enumerate() {
         let response = send_request(
             &mut client,
@@ -2804,18 +2815,35 @@ async fn test_schema_validation_lets_token_id_input_through() {
             HashMap::new(),
         )
         .await;
+        assert_unrecognized_refused(&response, what);
         assert!(
-            matches!(response.decision, Decision::Allow),
-            "{what}: {:?}",
-            response.decision
-        );
-        assert_eq!(
-            response.audit.tags,
-            vec!["ai-gateway".to_string()],
-            "{what}"
+            !response
+                .audit
+                .reason_codes
+                .contains(&"SCHEMA_VALIDATION_FAILED".to_string()),
+            "{what}: the schema refused it"
         );
     }
+    client.close().await.unwrap();
+    handle.abort();
 
+    // Allowed with `fail-open`
+    let config = AiGatewayConfig {
+        fail_open: true,
+        ..schema_block_config()
+    };
+    let (mut client, handle) = start_agent(config).await;
+    for (i, (what, uri, body)) in bodies.iter().enumerate() {
+        let response = send_request(
+            &mut client,
+            &format!("test-input-16-open-{i}"),
+            uri,
+            body,
+            HashMap::new(),
+        )
+        .await;
+        assert_unrecognized_allowed(&response, what);
+    }
     client.close().await.unwrap();
     handle.abort();
 }
@@ -2923,6 +2951,936 @@ async fn test_unknown_path_body_with_input_is_read_as_an_ai_request() {
     )
     .await;
     assert_blocked(&response, "PROMPT_INJECTION", "unknown path");
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+// ============================================================================
+// Bodies the agent cannot read
+//
+// A body that is not an AI request the agent can read (not JSON, JSON of
+// another shape, token ids, a malformed `input`, `instructions` or stored
+// prompt `variables`) is not checked. It follows `fail-open`, as a body that
+// is not valid UTF-8 does: refused with 400 by default, passed with the audit
+// tag `unrecognized-format` when `fail-open` is set. A body with no bytes is
+// not an unreadable request.
+// ============================================================================
+
+/// Assert that the request was refused as an unrecognized format: 400, with
+/// both tags and the reason code in the audit record.
+fn assert_unrecognized_refused(response: &zentinel_agent_protocol::AgentResponse, what: &str) {
+    match &response.decision {
+        Decision::Block { status, body, .. } => {
+            assert_eq!(*status, 400, "{what}");
+            assert_eq!(
+                body.as_deref(),
+                Some("Unrecognized request format"),
+                "{what}"
+            );
+        }
+        other => panic!("{what}: not refused: {other:?}"),
+    }
+    assert_eq!(
+        response.audit.tags,
+        vec![
+            "ai-gateway".to_string(),
+            "blocked".to_string(),
+            "unrecognized-format".to_string()
+        ],
+        "{what}"
+    );
+    assert_eq!(
+        response.audit.reason_codes,
+        vec!["UNRECOGNIZED_FORMAT".to_string()],
+        "{what}"
+    );
+    assert!(
+        response.request_headers.is_empty() && response.response_headers.is_empty(),
+        "{what}: headers were set"
+    );
+}
+
+/// Assert that the request was passed untouched, with both tags and the reason
+/// code in the audit record.
+fn assert_unrecognized_allowed(response: &zentinel_agent_protocol::AgentResponse, what: &str) {
+    assert!(
+        matches!(response.decision, Decision::Allow),
+        "{what}: {:?}",
+        response.decision
+    );
+    assert!(
+        response.request_headers.is_empty() && response.response_headers.is_empty(),
+        "{what}: headers were set"
+    );
+    assert!(response.request_body_mutation.is_none(), "{what}");
+    assert_eq!(
+        response.audit.tags,
+        vec!["ai-gateway".to_string(), "unrecognized-format".to_string()],
+        "{what}"
+    );
+    assert_eq!(
+        response.audit.reason_codes,
+        vec!["UNRECOGNIZED_FORMAT".to_string()],
+        "{what}"
+    );
+}
+
+/// Bodies the agent cannot read as an AI request, as `(what, uri, body)`. All
+/// are valid UTF-8, so the answer is not the invalid UTF-8 one.
+const UNREADABLE_BODIES: [(&str, &str, &str); 22] = [
+    (
+        "chat: not JSON",
+        "/v1/chat/completions",
+        "this is not json",
+    ),
+    (
+        "chat: truncated JSON",
+        "/v1/chat/completions",
+        r#"{"model": "gpt-4", "messages": ["#,
+    ),
+    (
+        "chat: JSON of another shape",
+        "/v1/chat/completions",
+        r#"{"purpose": "fine-tune"}"#,
+    ),
+    ("chat: a JSON array", "/v1/chat/completions", "[]"),
+    (
+        "chat: a JSON string",
+        "/v1/chat/completions",
+        r#""Hello""#,
+    ),
+    (
+        "chat: no messages",
+        "/v1/chat/completions",
+        r#"{"model": "gpt-4"}"#,
+    ),
+    (
+        "chat: empty messages",
+        "/v1/chat/completions",
+        r#"{"model": "gpt-4", "messages": []}"#,
+    ),
+    (
+        "chat: content is a number",
+        "/v1/chat/completions",
+        r#"{"model": "gpt-4", "messages": [{"role": "user", "content": 5}]}"#,
+    ),
+    ("chat: spaces only", "/v1/chat/completions", "  \n  "),
+    (
+        "anthropic: JSON of another shape",
+        "/v1/messages",
+        r#"{"purpose": "fine-tune"}"#,
+    ),
+    (
+        "files: a multipart upload",
+        "/v1/files",
+        "--boundary\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nfine-tune\r\n--boundary--\r\n",
+    ),
+    (
+        "files: JSON",
+        "/v1/files",
+        r#"{"purpose": "fine-tune", "file": "abc"}"#,
+    ),
+    (
+        "unknown path: JSON of another shape",
+        "/api/users",
+        r#"{"name": "Ada", "email_verified": true}"#,
+    ),
+    ("unknown path: plain text", "/api/echo", "hello"),
+    (
+        "responses: instructions is an array",
+        "/v1/responses",
+        r#"{"model": "gpt-4o", "instructions": ["Be terse."], "input": "Hello"}"#,
+    ),
+    (
+        "responses: instructions is an object",
+        "/v1/responses",
+        r#"{"model": "gpt-4o", "instructions": {"text": "Be terse."}, "input": "Hello"}"#,
+    ),
+    (
+        "responses: instructions is a number",
+        "/v1/responses",
+        r#"{"model": "gpt-4o", "instructions": 5, "input": "Hello"}"#,
+    ),
+    (
+        "responses: instructions is a boolean",
+        "/v1/responses",
+        r#"{"model": "gpt-4o", "instructions": true, "input": "Hello"}"#,
+    ),
+    (
+        "responses: instructions is an array and no input",
+        "/v1/responses",
+        r#"{"model": "gpt-4o", "previous_response_id": "resp_1", "instructions": ["Be terse."]}"#,
+    ),
+    (
+        "responses: malformed input",
+        "/v1/responses",
+        r#"{"model": "gpt-4o", "input": [{"role": "user", "content": 5}]}"#,
+    ),
+    (
+        "responses: stored prompt variables are not an object",
+        "/v1/responses",
+        r#"{"model": "gpt-4o", "prompt": {"id": "pmpt_1", "variables": ["Hello"]}}"#,
+    ),
+    (
+        "responses: stored prompt variable is a number, next to input",
+        "/v1/responses",
+        r#"{"model": "gpt-4o", "prompt": {"id": "pmpt_1", "variables": {"n": 5}}, "input": "Hello"}"#,
+    ),
+];
+
+/// Every body that is not read: the ones above and the token ids.
+fn all_unreadable_bodies() -> Vec<(&'static str, &'static str, &'static str)> {
+    UNREADABLE_BODIES
+        .iter()
+        .chain(TOKEN_ID_BODIES.iter())
+        .copied()
+        .collect()
+}
+
+/// By default an unreadable body is refused with 400, not passed on unchecked.
+#[tokio::test]
+async fn test_unreadable_bodies_are_refused_by_default() {
+    let (mut client, handle) = start_agent(AiGatewayConfig::default()).await;
+
+    for (i, (what, uri, body)) in all_unreadable_bodies().iter().enumerate() {
+        let response = send_request(
+            &mut client,
+            &format!("test-unreadable-1-{i}"),
+            uri,
+            body,
+            HashMap::new(),
+        )
+        .await;
+        assert_unrecognized_refused(&response, what);
+    }
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// With `fail-open` an unreadable body passes untouched, tagged and with the
+/// reason code, and none of the checks that apply to a read body runs.
+#[tokio::test]
+async fn test_unreadable_bodies_pass_with_fail_open() {
+    let config = AiGatewayConfig {
+        allowed_models: vec!["gpt-5".to_string()],
+        max_tokens_per_request: Some(1),
+        pii_action: PiiAction::Block,
+        rate_limit_requests: 1,
+        fail_open: true,
+        ..Default::default()
+    };
+    let (mut client, handle) = start_agent(config).await;
+
+    // Twice each, so that a request rate limit of 1 would show
+    for round in 0..2 {
+        for (i, (what, uri, body)) in all_unreadable_bodies().iter().enumerate() {
+            let response = send_request(
+                &mut client,
+                &format!("test-unreadable-2-{round}-{i}"),
+                uri,
+                body,
+                HashMap::new(),
+            )
+            .await;
+            assert_unrecognized_allowed(&response, what);
+        }
+    }
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// `block-mode` off only turns the detections into tags: a body that is not
+/// read is refused all the same, as a body that is not valid UTF-8 is.
+#[tokio::test]
+async fn test_unreadable_body_is_refused_in_detect_only_mode() {
+    let config = AiGatewayConfig {
+        block_mode: false,
+        ..Default::default()
+    };
+    let (mut client, handle) = start_agent(config).await;
+
+    for (i, (what, uri, body)) in all_unreadable_bodies().iter().enumerate() {
+        let response = send_request(
+            &mut client,
+            &format!("test-unreadable-3-{i}"),
+            uri,
+            body,
+            HashMap::new(),
+        )
+        .await;
+        assert_unrecognized_refused(&response, what);
+    }
+
+    client.close().await.unwrap();
+    handle.abort();
+
+    // `fail-open` is what lets one through, in detect-only mode as well
+    let config = AiGatewayConfig {
+        block_mode: false,
+        fail_open: true,
+        ..Default::default()
+    };
+    let (mut client, handle) = start_agent(config).await;
+    for (i, (what, uri, body)) in all_unreadable_bodies().iter().enumerate() {
+        let response = send_request(
+            &mut client,
+            &format!("test-unreadable-3-open-{i}"),
+            uri,
+            body,
+            HashMap::new(),
+        )
+        .await;
+        assert_unrecognized_allowed(&response, what);
+    }
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// A body of no bytes is not an unreadable AI request: it is allowed, tagged
+/// `ai-gateway` only, whatever `fail-open` says.
+#[tokio::test]
+async fn test_empty_body_is_allowed_and_not_tagged_as_unrecognized() {
+    for fail_open in [false, true] {
+        let config = AiGatewayConfig {
+            fail_open,
+            ..Default::default()
+        };
+        let (mut client, handle) = start_agent(config).await;
+
+        for (i, uri) in ["/v1/chat/completions", "/v1/responses", "/api/users"]
+            .iter()
+            .enumerate()
+        {
+            let response = send_request(
+                &mut client,
+                &format!("test-unreadable-4-{fail_open}-{i}"),
+                uri,
+                "",
+                HashMap::new(),
+            )
+            .await;
+            assert!(
+                matches!(response.decision, Decision::Allow),
+                "{uri}: {:?}",
+                response.decision
+            );
+            assert_eq!(response.audit.tags, vec!["ai-gateway".to_string()], "{uri}");
+            assert!(response.audit.reason_codes.is_empty(), "{uri}");
+            assert!(response.request_headers.is_empty(), "{uri}");
+        }
+
+        client.close().await.unwrap();
+        handle.abort();
+    }
+}
+
+/// With schema validation in block mode, a body the schema refuses gets the
+/// schema's 400, which comes first. A body the schema accepts but the parser
+/// does not read is the unreadable one.
+#[tokio::test]
+async fn test_schema_error_comes_before_unrecognized_format() {
+    let (mut client, handle) = start_agent(schema_block_config()).await;
+
+    for (i, (what, uri, body)) in [
+        (
+            "chat: no messages",
+            "/v1/chat/completions",
+            r#"{"model": "gpt-4"}"#,
+        ),
+        ("chat: not JSON", "/v1/chat/completions", "this is not json"),
+        (
+            "responses: instructions is an array",
+            "/v1/responses",
+            r#"{"model": "gpt-4o", "instructions": ["Be terse."], "input": "Hello"}"#,
+        ),
+        (
+            "responses: instructions is a number and no input",
+            "/v1/responses",
+            r#"{"model": "gpt-4o", "instructions": 5}"#,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let response = send_request(
+            &mut client,
+            &format!("test-unreadable-5-{i}"),
+            uri,
+            body,
+            HashMap::new(),
+        )
+        .await;
+        assert!(
+            matches!(response.decision, Decision::Block { status: 400, .. }),
+            "{what}: {:?}",
+            response.decision
+        );
+        assert_eq!(
+            response.audit.reason_codes,
+            vec!["SCHEMA_VALIDATION_FAILED".to_string()],
+            "{what}"
+        );
+        assert!(
+            response.audit.tags.contains(&"schema-invalid".to_string())
+                && !response
+                    .audit
+                    .tags
+                    .contains(&"unrecognized-format".to_string()),
+            "{what}: tags {:?}",
+            response.audit.tags
+        );
+    }
+
+    client.close().await.unwrap();
+    handle.abort();
+
+    // In detect-only mode the schema's answer is a tag, not a 400, and the
+    // body then meets the parser
+    let config = AiGatewayConfig {
+        block_mode: false,
+        ..schema_block_config()
+    };
+    let (mut client, handle) = start_agent(config).await;
+    let response = send_request(
+        &mut client,
+        "test-unreadable-5-detect",
+        "/v1/chat/completions",
+        r#"{"model": "gpt-4"}"#,
+        HashMap::new(),
+    )
+    .await;
+    assert_unrecognized_refused(&response, "detect-only, schema-invalid body");
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// `instructions` of another type makes the body unreadable, but a body whose
+/// `messages` or `prompt` is read stays read, with the `instructions` left
+/// out, as with an `input` that is not read. `null` is absent.
+#[tokio::test]
+async fn test_instructions_of_another_type_leaves_a_readable_body_read() {
+    let (mut client, handle) = start_agent(AiGatewayConfig::default()).await;
+
+    let bodies = [
+        (
+            "chat",
+            "/v1/chat/completions",
+            format!(
+                r#"{{"model": "gpt-4", "instructions": ["Be terse."],
+                    "messages": [{{"role": "user", "content": "{BLOCKED_TEXT}"}}]}}"#
+            ),
+        ),
+        (
+            "completions prompt",
+            "/v1/completions",
+            format!(
+                r#"{{"model": "gpt-3.5-turbo-instruct", "instructions": 5,
+                    "prompt": "{BLOCKED_TEXT}"}}"#
+            ),
+        ),
+        (
+            "instructions is null",
+            "/v1/responses",
+            format!(r#"{{"model": "gpt-4o", "instructions": null, "input": "{BLOCKED_TEXT}"}}"#),
+        ),
+    ];
+
+    for (i, (what, uri, body)) in bodies.iter().enumerate() {
+        let response = send_request(
+            &mut client,
+            &format!("test-unreadable-6-{i}"),
+            uri,
+            body,
+            HashMap::new(),
+        )
+        .await;
+        assert_blocked(&response, "PROMPT_INJECTION", what);
+    }
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// A `model` that is not a string cannot be read: the body is unreadable and
+/// follows `fail-open`, not passed on unchecked because the parser gave up.
+/// `null` is no model, and the body is read.
+#[tokio::test]
+async fn test_model_of_another_type_is_unreadable() {
+    let bodies = [
+        (
+            "chat: model is a number",
+            "/v1/chat/completions",
+            r#"{"model": 5, "messages": [{"role": "user", "content": "Hello"}]}"#,
+        ),
+        (
+            "chat: model is an array",
+            "/v1/chat/completions",
+            r#"{"model": ["gpt-4"], "messages": [{"role": "user", "content": "Hello"}]}"#,
+        ),
+        (
+            "chat: model is an object",
+            "/v1/chat/completions",
+            r#"{"model": {"name": "gpt-4"}, "messages": [{"role": "user", "content": "Hello"}]}"#,
+        ),
+        (
+            "completions: model is a boolean",
+            "/v1/completions",
+            r#"{"model": true, "prompt": "Hello"}"#,
+        ),
+        (
+            "responses: model is a number",
+            "/v1/responses",
+            r#"{"model": 5, "input": "Hello"}"#,
+        ),
+        (
+            "anthropic: model is a number",
+            "/v1/messages",
+            r#"{"model": 5, "max_tokens": 100, "messages": [{"role": "user", "content": "Hello"}]}"#,
+        ),
+        (
+            "unknown path: model is a number",
+            "/api/chat",
+            r#"{"model": 5, "messages": [{"role": "user", "content": "Hello"}]}"#,
+        ),
+    ];
+
+    // Refused by default, and the injection text in it is not what decides
+    let (mut client, handle) = start_agent(AiGatewayConfig::default()).await;
+    for (i, (what, uri, body)) in bodies.iter().enumerate() {
+        let response = send_request(
+            &mut client,
+            &format!("test-unreadable-7-{i}"),
+            uri,
+            body,
+            HashMap::new(),
+        )
+        .await;
+        assert_unrecognized_refused(&response, what);
+    }
+    client.close().await.unwrap();
+    handle.abort();
+
+    // Allowed with `fail-open`, tagged and with the reason code, with no
+    // check run on it
+    let config = AiGatewayConfig {
+        fail_open: true,
+        max_tokens_per_request: Some(1),
+        allowed_models: vec!["gpt-5".to_string()],
+        ..Default::default()
+    };
+    let (mut client, handle) = start_agent(config).await;
+    for (i, (what, uri, body)) in bodies.iter().enumerate() {
+        let response = send_request(
+            &mut client,
+            &format!("test-unreadable-7-open-{i}"),
+            uri,
+            body,
+            HashMap::new(),
+        )
+        .await;
+        assert_unrecognized_allowed(&response, what);
+    }
+    client.close().await.unwrap();
+    handle.abort();
+
+    // `model: null` is no model: the body is read, and checked
+    let (mut client, handle) = start_agent(AiGatewayConfig::default()).await;
+    let body = format!(
+        r#"{{"model": null, "messages": [{{"role": "user", "content": "{BLOCKED_TEXT}"}}]}}"#
+    );
+    let response = send_request(
+        &mut client,
+        "test-unreadable-7-null",
+        "/v1/chat/completions",
+        &body,
+        HashMap::new(),
+    )
+    .await;
+    assert_blocked(&response, "PROMPT_INJECTION", "model is null");
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+// ----------------------------------------------------------------------------
+// Chunks that are not base64
+// ----------------------------------------------------------------------------
+
+/// Send the request headers, then each of `chunks` as a body chunk with its
+/// `data` exactly as given (not encoded), the last one with `is_last`.
+async fn send_raw_chunks(
+    client: &mut AgentClientV2Uds,
+    correlation_id: &str,
+    uri: &str,
+    chunks: &[String],
+) -> zentinel_agent_protocol::AgentResponse {
+    let headers_event = RequestHeadersEvent {
+        metadata: test_metadata(correlation_id),
+        method: "POST".to_string(),
+        uri: uri.to_string(),
+        headers: HashMap::new(),
+    };
+    client
+        .send_request_headers(correlation_id, &headers_event)
+        .await
+        .unwrap();
+
+    let mut bytes_received = 0;
+    let mut response = None;
+    for (i, data) in chunks.iter().enumerate() {
+        bytes_received += data.len();
+        let body_event = RequestBodyChunkEvent {
+            correlation_id: correlation_id.to_string(),
+            data: data.clone(),
+            is_last: i + 1 == chunks.len(),
+            total_size: None,
+            chunk_index: i as u32,
+            bytes_received,
+        };
+        response = Some(
+            client
+                .send_request_body_chunk(correlation_id, &body_event)
+                .await
+                .unwrap(),
+        );
+    }
+    response.expect("at least one chunk")
+}
+
+/// Bodies sent in chunks of which one cannot be decoded, as
+/// `(what, chunks as sent)`. The chunk that is lost is not known, so the
+/// body is not whole, whatever the others hold.
+fn undecodable_chunk_bodies() -> Vec<(&'static str, Vec<String>)> {
+    let broken = "%%% not base64 %%%".to_string();
+    let chat =
+        BASE64.encode(r#"{"model": "gpt-4", "messages": [{"role": "user", "content": "Hello"}]}"#);
+    let injection = BASE64.encode(format!(
+        r#"{{"model": "gpt-4", "messages": [{{"role": "user", "content": "{BLOCKED_TEXT}"}}]}}"#
+    ));
+    let (first_half, second_half) = (
+        BASE64.encode(r#"{"model": "gpt-4", "messages": [{"role": "user", "#),
+        BASE64.encode(r#""content": "Hello"}]}"#),
+    );
+    vec![
+        ("the only chunk", vec![broken.clone()]),
+        ("the first of two", vec![broken.clone(), chat.clone()]),
+        ("the last of two", vec![chat.clone(), broken.clone()]),
+        (
+            "between two others",
+            vec![first_half, broken.clone(), second_half],
+        ),
+        (
+            "after a chunk that reads as a clean body",
+            vec![chat, broken.clone()],
+        ),
+        (
+            "after a chunk that holds a prompt injection",
+            vec![injection, broken.clone()],
+        ),
+        (
+            "after a chunk that is not valid UTF-8",
+            vec![BASE64.encode([0xff, 0xfe, 0xfd]), broken.clone()],
+        ),
+        (
+            "an empty chunk and a broken one",
+            vec![String::new(), broken],
+        ),
+    ]
+}
+
+/// A chunk that cannot be decoded is not dropped quietly: the body is
+/// unreadable, with all the others as well as with none. The answer is the
+/// unreadable-body one (not the invalid UTF-8 one), and a body that is empty
+/// because its only chunk was lost is not the empty body that is allowed.
+#[tokio::test]
+async fn test_undecodable_chunk_makes_the_body_unreadable() {
+    for (config_name, config) in [
+        ("default", AiGatewayConfig::default()),
+        (
+            "block-mode off",
+            AiGatewayConfig {
+                block_mode: false,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let (mut client, handle) = start_agent(config).await;
+        for (i, (what, chunks)) in undecodable_chunk_bodies().iter().enumerate() {
+            let response = send_raw_chunks(
+                &mut client,
+                &format!("test-unreadable-8-{config_name}-{i}"),
+                "/v1/chat/completions",
+                chunks,
+            )
+            .await;
+            assert_unrecognized_refused(&response, &format!("{config_name}: {what}"));
+        }
+        client.close().await.unwrap();
+        handle.abort();
+    }
+}
+
+/// With `fail-open` the body passes, tagged, and no check runs on what could
+/// be decoded of it.
+#[tokio::test]
+async fn test_undecodable_chunk_passes_with_fail_open() {
+    let config = AiGatewayConfig {
+        fail_open: true,
+        allowed_models: vec!["gpt-5".to_string()],
+        max_tokens_per_request: Some(1),
+        pii_action: PiiAction::Block,
+        rate_limit_requests: 1,
+        ..Default::default()
+    };
+    let (mut client, handle) = start_agent(config).await;
+
+    // Twice each, so that a request rate limit of 1 would show
+    for round in 0..2 {
+        for (i, (what, chunks)) in undecodable_chunk_bodies().iter().enumerate() {
+            let response = send_raw_chunks(
+                &mut client,
+                &format!("test-unreadable-9-{round}-{i}"),
+                "/v1/chat/completions",
+                chunks,
+            )
+            .await;
+            assert_unrecognized_allowed(&response, what);
+        }
+    }
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// The lost chunk belongs to its request only: the next one, on the same
+/// connection, is read as usual.
+#[tokio::test]
+async fn test_undecodable_chunk_does_not_mark_the_next_request() {
+    let (mut client, handle) = start_agent(AiGatewayConfig::default()).await;
+
+    let response = send_raw_chunks(
+        &mut client,
+        "test-unreadable-10-broken",
+        "/v1/chat/completions",
+        &["%%%".to_string()],
+    )
+    .await;
+    assert_unrecognized_refused(&response, "the request with the broken chunk");
+
+    let body = openai_request("gpt-4", &[("user", "Hello")]);
+    let response = send_raw_chunks(
+        &mut client,
+        "test-unreadable-10-next",
+        "/v1/chat/completions",
+        &[BASE64.encode(body)],
+    )
+    .await;
+    assert!(
+        matches!(response.decision, Decision::Allow),
+        "{:?}",
+        response.decision
+    );
+    assert!(sets_request_header(
+        &response,
+        "X-AI-Gateway-Provider",
+        "openai"
+    ));
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// The mark of a chunk that could not be decoded belongs to the request it
+/// came in: when the same correlation id starts again with new headers, the
+/// new request is read as usual.
+#[tokio::test]
+async fn test_undecodable_chunk_is_forgotten_when_the_same_id_starts_again() {
+    let (mut client, handle) = start_agent(AiGatewayConfig::default()).await;
+    let id = "test-unreadable-11";
+
+    // A broken chunk that is not the last one, and the request never ends
+    let headers_event = RequestHeadersEvent {
+        metadata: test_metadata(id),
+        method: "POST".to_string(),
+        uri: "/v1/chat/completions".to_string(),
+        headers: HashMap::new(),
+    };
+    client
+        .send_request_headers(id, &headers_event)
+        .await
+        .unwrap();
+    let broken = RequestBodyChunkEvent {
+        correlation_id: id.to_string(),
+        data: "%%% not base64 %%%".to_string(),
+        is_last: false,
+        total_size: None,
+        chunk_index: 0,
+        bytes_received: 18,
+    };
+    let response = client.send_request_body_chunk(id, &broken).await.unwrap();
+    assert!(matches!(response.decision, Decision::Allow));
+
+    // The same id again, from the headers
+    let body = openai_request("gpt-4", &[("user", "Hello")]);
+    let response = send_raw_chunks(
+        &mut client,
+        id,
+        "/v1/chat/completions",
+        &[BASE64.encode(body)],
+    )
+    .await;
+    assert!(
+        matches!(response.decision, Decision::Allow),
+        "{:?}",
+        response.decision
+    );
+    assert!(sets_request_header(
+        &response,
+        "X-AI-Gateway-Provider",
+        "openai"
+    ));
+    assert!(!response
+        .audit
+        .tags
+        .contains(&"unrecognized-format".to_string()));
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// A body that is not read is not redacted either: with `fail-open` and
+/// `pii-action redact`, PII in it goes on as it is, with no replacement.
+#[tokio::test]
+async fn test_unreadable_body_is_not_redacted_with_fail_open() {
+    let config = AiGatewayConfig {
+        pii_action: PiiAction::Redact,
+        fail_open: true,
+        ..Default::default()
+    };
+    let (mut client, handle) = start_agent(config).await;
+
+    let bodies = [
+        (
+            "not JSON",
+            "/v1/chat/completions",
+            "write to john@example.com",
+        ),
+        (
+            "JSON of another shape",
+            "/v1/files",
+            r#"{"contact": "john@example.com"}"#,
+        ),
+        (
+            "token ids and a user field",
+            "/v1/embeddings",
+            r#"{"model": "text-embedding-3-small", "input": [1, 2, 3], "user": "john@example.com"}"#,
+        ),
+    ];
+    for (i, (what, uri, body)) in bodies.iter().enumerate() {
+        let response = send_request(
+            &mut client,
+            &format!("test-unreadable-12-{i}"),
+            uri,
+            body,
+            HashMap::new(),
+        )
+        .await;
+        assert_unrecognized_allowed(&response, what);
+        assert!(response.request_body_mutation.is_none(), "{what}");
+    }
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// A body sent in several chunks is judged once it is whole: a JSON body cut
+/// at the chunk boundaries is read, the checks run on the whole text (a phrase
+/// cut in two is found), and a body that is not an AI request when whole is
+/// unreadable though each of its chunks is valid base64.
+#[tokio::test]
+async fn test_body_in_several_chunks_is_judged_when_whole() {
+    /// `body` cut into pieces of at most `size` bytes, each as base64
+    fn in_chunks(body: &str, size: usize) -> Vec<String> {
+        body.as_bytes()
+            .chunks(size)
+            .map(|c| BASE64.encode(c))
+            .collect()
+    }
+
+    let (mut client, handle) = start_agent(AiGatewayConfig::default()).await;
+
+    // A chat body cut mid-token: no chunk is JSON by itself
+    let clean = openai_request("gpt-4", &[("user", "What is the capital of France?")]);
+    let chunks = in_chunks(&clean, 17);
+    assert!(chunks.len() > 3);
+    let response = send_raw_chunks(
+        &mut client,
+        "test-unreadable-13-clean",
+        "/v1/chat/completions",
+        &chunks,
+    )
+    .await;
+    assert!(
+        matches!(response.decision, Decision::Allow),
+        "{:?}",
+        response.decision
+    );
+    assert!(sets_request_header(
+        &response,
+        "X-AI-Gateway-Provider",
+        "openai"
+    ));
+
+    // The phrase the checks look for is cut across chunks
+    let injected = openai_request("gpt-4", &[("user", BLOCKED_TEXT)]);
+    let response = send_raw_chunks(
+        &mut client,
+        "test-unreadable-13-injected",
+        "/v1/chat/completions",
+        &in_chunks(&injected, 11),
+    )
+    .await;
+    assert_blocked(&response, "PROMPT_INJECTION", "a phrase cut across chunks");
+
+    // Whole, it is not an AI request
+    let response = send_raw_chunks(
+        &mut client,
+        "test-unreadable-13-other",
+        "/v1/chat/completions",
+        &in_chunks(r#"{"purpose": "fine-tune", "file": "abc"}"#, 9),
+    )
+    .await;
+    assert_unrecognized_refused(&response, "another shape, cut into chunks");
+
+    client.close().await.unwrap();
+    handle.abort();
+}
+
+/// A body of no bytes is allowed, but with schema validation and block mode on
+/// the schema refuses it first (it is not JSON), as it always did.
+#[tokio::test]
+async fn test_empty_body_meets_the_schema_first() {
+    let (mut client, handle) = start_agent(schema_block_config()).await;
+
+    let response = send_request(
+        &mut client,
+        "test-unreadable-14",
+        "/v1/chat/completions",
+        "",
+        HashMap::new(),
+    )
+    .await;
+    assert!(
+        matches!(response.decision, Decision::Block { status: 400, .. }),
+        "{:?}",
+        response.decision
+    );
+    assert_eq!(
+        response.audit.reason_codes,
+        vec!["SCHEMA_VALIDATION_FAILED".to_string()]
+    );
 
     client.close().await.unwrap();
     handle.abort();
