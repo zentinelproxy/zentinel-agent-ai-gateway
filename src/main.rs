@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 use tracing::info;
 use tracing_subscriber::{fmt, EnvFilter};
-use zentinel_agent_ai_gateway::{AiGatewayAgent, AiGatewayConfig, PiiAction};
+use zentinel_agent_ai_gateway::{AiGatewayAgent, AiGatewayConfig, PiiAction, StringOrList};
 use zentinel_agent_protocol::v2::{GrpcAgentServerV2, UdsAgentServerV2};
 
 /// AI Gateway Agent for Zentinel proxy
@@ -100,15 +100,15 @@ async fn main() -> Result<()> {
         PiiAction::Log
     });
 
-    // Parse allowed models
+    // Parse allowed models. A value that names nothing usable (`,`, a blank)
+    // is refused as it is in the `config { }` block, instead of becoming an
+    // empty list, which allows every model.
     let allowed_models: Vec<String> = if args.allowed_models.is_empty() {
         Vec::new()
     } else {
-        args.allowed_models
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
+        StringOrList::One(args.allowed_models)
+            .entries("--allowed-models (ALLOWED_MODELS)")
+            .map_err(|e| anyhow::anyhow!(e))?
     };
 
     // Build config
