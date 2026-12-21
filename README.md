@@ -323,7 +323,9 @@ depends on the proxy:
 The agent reports counters (`ai_gateway_requests_total`,
 `ai_gateway_requests_blocked_total`, `ai_gateway_prompt_injection_detections_total`,
 `ai_gateway_pii_detections_total`, `ai_gateway_jailbreak_detections_total`) and
-an `ai_gateway_in_flight_requests` gauge over the protocol.
+an `ai_gateway_in_flight_requests` gauge over the protocol. A request counts as
+in flight from its headers until its last body chunk or until the proxy reports
+it complete, so a request without a body leaves the gauge when it finishes.
 
 ### Bodies the agent cannot read
 

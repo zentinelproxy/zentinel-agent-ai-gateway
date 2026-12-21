@@ -28,7 +28,7 @@ use zentinel_agent_protocol::v2::{
 };
 use zentinel_agent_protocol::{
     AgentResponse, AuditMetadata, BodyMutation, Decision, EventType, HeaderOp,
-    RequestBodyChunkEvent, RequestHeadersEvent,
+    RequestBodyChunkEvent, RequestCompleteEvent, RequestHeadersEvent,
 };
 
 /// Action to take when PII is detected
@@ -1076,6 +1076,19 @@ impl AgentHandlerV2 for AiGatewayAgent {
 
         AgentResponse::default_allow()
     }
+
+    /// Release the state of a request that has finished.
+    ///
+    /// The body handler removes the state on the last chunk. A request that
+    /// sends no body, is refused before its body, or whose client goes away
+    /// in the middle of it never reaches that chunk, so this is where its
+    /// state is released. The proxy sends the event at the end of every
+    /// request to each agent that took part, whatever its `events` list says
+    /// (Zentinel 26.11_3 and later).
+    async fn on_request_complete(&self, event: RequestCompleteEvent) -> AgentResponse {
+        self.requests.lock().await.remove(&event.correlation_id);
+        AgentResponse::default_allow()
+    }
 }
 
 /// The answer for a body that is valid UTF-8 and that the agent cannot read as
@@ -1412,5 +1425,184 @@ mod tests {
             serde_json::from_str(r#"{"a":1,"b":{"x":true,"y":[2,1]}}"#).unwrap();
         assert_eq!(canonical_config_hash(&a), canonical_config_hash(&b));
         assert_ne!(canonical_config_hash(&a), canonical_config_hash(&c));
+    }
+
+    fn metadata(correlation_id: &str) -> zentinel_agent_protocol::RequestMetadata {
+        zentinel_agent_protocol::RequestMetadata {
+            correlation_id: correlation_id.to_string(),
+            request_id: format!("req-{correlation_id}"),
+            client_ip: "10.0.0.1".to_string(),
+            client_port: 40000,
+            server_name: None,
+            protocol: "HTTP/1.1".to_string(),
+            tls_version: None,
+            tls_cipher: None,
+            route_id: None,
+            upstream_id: None,
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            traceparent: None,
+        }
+    }
+
+    fn headers_event(correlation_id: &str) -> RequestHeadersEvent {
+        RequestHeadersEvent {
+            metadata: metadata(correlation_id),
+            method: "POST".to_string(),
+            uri: "/v1/chat/completions".to_string(),
+            headers: HashMap::new(),
+        }
+    }
+
+    fn chunk_event(
+        correlation_id: &str,
+        chunk_index: u32,
+        is_last: bool,
+        body: &str,
+    ) -> RequestBodyChunkEvent {
+        RequestBodyChunkEvent {
+            correlation_id: correlation_id.to_string(),
+            data: BASE64.encode(body),
+            is_last,
+            total_size: None,
+            chunk_index,
+            bytes_received: body.len(),
+        }
+    }
+
+    fn complete_event(correlation_id: &str) -> RequestCompleteEvent {
+        RequestCompleteEvent {
+            correlation_id: correlation_id.to_string(),
+            status: 200,
+            duration_ms: 5,
+            request_body_size: 0,
+            response_body_size: 0,
+            upstream_attempts: 1,
+            upstream: None,
+            from_cache: false,
+            error: None,
+        }
+    }
+
+    /// Requests whose state the agent still holds.
+    async fn held(agent: &AiGatewayAgent) -> usize {
+        agent.requests.lock().await.len()
+    }
+
+    fn in_flight_gauge(agent: &AiGatewayAgent) -> f64 {
+        agent
+            .metrics_report()
+            .expect("the agent reports metrics")
+            .gauges
+            .iter()
+            .find(|g| g.name == "ai_gateway_in_flight_requests")
+            .expect("the in-flight gauge is reported")
+            .value
+    }
+
+    const CHAT_BODY: &str = r#"{"model":"gpt-4","messages":[{"role":"user","content":"hello"}]}"#;
+
+    /// A request that sends no body (a GET, or Content-Length 0) never gets a
+    /// body chunk, so only the request-complete event can release its state.
+    #[tokio::test]
+    async fn state_of_a_request_without_a_body_is_released_on_complete() {
+        let agent = AiGatewayAgent::new(AiGatewayConfig::default());
+
+        agent.on_request_headers(headers_event("no-body")).await;
+        assert_eq!(held(&agent).await, 1);
+        assert_eq!(in_flight_gauge(&agent), 1.0);
+
+        let response = agent.on_request_complete(complete_event("no-body")).await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, 0);
+        assert_eq!(in_flight_gauge(&agent), 0.0);
+    }
+
+    /// A client that goes away in the middle of its body never sends the last
+    /// chunk.
+    #[tokio::test]
+    async fn state_of_a_request_cut_off_mid_body_is_released_on_complete() {
+        let agent = AiGatewayAgent::new(AiGatewayConfig::default());
+
+        agent.on_request_headers(headers_event("cut-off")).await;
+        agent
+            .on_request_body_chunk(chunk_event("cut-off", 0, false, "{\"model\":"))
+            .await;
+        assert_eq!(held(&agent).await, 1);
+
+        let response = agent.on_request_complete(complete_event("cut-off")).await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, 0);
+        assert_eq!(in_flight_gauge(&agent), 0.0);
+    }
+
+    /// A request whose last chunk arrived has already given up its state, so
+    /// the request-complete event that follows has nothing to remove.
+    #[tokio::test]
+    async fn complete_after_the_last_body_chunk_changes_nothing() {
+        let agent = AiGatewayAgent::new(AiGatewayConfig::default());
+
+        agent.on_request_headers(headers_event("whole")).await;
+        let response = agent
+            .on_request_body_chunk(chunk_event("whole", 0, true, CHAT_BODY))
+            .await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, 0);
+        assert_eq!(agent.requests_total.load(Ordering::Relaxed), 1);
+
+        let response = agent.on_request_complete(complete_event("whole")).await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, 0);
+        assert_eq!(agent.requests_total.load(Ordering::Relaxed), 1);
+    }
+
+    /// The proxy sends the event to every agent of the route, including for a
+    /// request this agent never saw; that, and a second event for the same
+    /// request, must leave other requests alone.
+    #[tokio::test]
+    async fn complete_for_an_unknown_request_changes_nothing() {
+        let agent = AiGatewayAgent::new(AiGatewayConfig::default());
+
+        let response = agent.on_request_complete(complete_event("unknown")).await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, 0);
+
+        agent.on_request_headers(headers_event("other")).await;
+        agent.on_request_headers(headers_event("done")).await;
+        agent.on_request_complete(complete_event("unknown")).await;
+        assert_eq!(held(&agent).await, 2);
+
+        agent.on_request_complete(complete_event("done")).await;
+        agent.on_request_complete(complete_event("done")).await;
+        assert_eq!(held(&agent).await, 1);
+        assert!(agent.requests.lock().await.contains_key("other"));
+    }
+
+    /// A correlation ID that comes back after the request completed is a new
+    /// request, read and checked as any other.
+    #[tokio::test]
+    async fn correlation_id_is_handled_normally_after_complete() {
+        let agent = AiGatewayAgent::new(AiGatewayConfig::default());
+
+        // The first request is cut off with half a body that is not JSON.
+        agent.on_request_headers(headers_event("again")).await;
+        agent
+            .on_request_body_chunk(chunk_event("again", 0, false, "{not json"))
+            .await;
+        agent.on_request_complete(complete_event("again")).await;
+        assert_eq!(held(&agent).await, 0);
+
+        // The second request is whole and valid, and is allowed.
+        agent.on_request_headers(headers_event("again")).await;
+        assert_eq!(held(&agent).await, 1);
+        let response = agent
+            .on_request_body_chunk(chunk_event("again", 0, true, CHAT_BODY))
+            .await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(held(&agent).await, 0);
+        assert_eq!(agent.requests_total.load(Ordering::Relaxed), 1);
+        assert_eq!(agent.requests_blocked.load(Ordering::Relaxed), 0);
+
+        agent.on_request_complete(complete_event("again")).await;
+        assert_eq!(held(&agent).await, 0);
     }
 }
