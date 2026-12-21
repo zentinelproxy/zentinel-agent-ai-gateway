@@ -60,11 +60,11 @@ struct Args {
     #[arg(long, env = "ADD_COST_HEADERS", default_value = "true")]
     add_cost_headers: bool,
 
-    /// Block mode (false = detect-only, log but don't block)
+    /// Block mode (false = detect-only, log but don't block; a body the agent cannot read is refused all the same)
     #[arg(long, env = "BLOCK_MODE", default_value = "true")]
     block_mode: bool,
 
-    /// Allow requests on processing errors
+    /// Allow a body that is not valid UTF-8, or that the agent cannot read as an AI request, instead of answering 400
     #[arg(long, env = "FAIL_OPEN", default_value = "false")]
     fail_open: bool,
 

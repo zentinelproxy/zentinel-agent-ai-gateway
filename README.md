@@ -30,9 +30,11 @@ JSON body once it has all of it, and checks the messages, `input` and system
 prompt against fixed regular expressions, the model against an allowlist and the
 requested `max_tokens` (`max_output_tokens` for the Responses API) against a
 limit. A failed check blocks with 403 (429 for rate limits, 400 for schema
-errors); with `--block-mode` off, detections are only logged and tagged. If the
-agent cannot be reached, the filter's `failure-mode` decides; the quick start
-uses `closed`.
+errors); with `--block-mode` off, detections are only logged and tagged. A body
+the agent cannot read as an AI request is not checked, so it is refused with 400
+unless `--fail-open` is set (see [Bodies the agent cannot read](#bodies-the-agent-cannot-read)).
+If the agent cannot be reached, the filter's `failure-mode` decides; the quick
+start uses `closed`.
 
 The detectors are regular expressions, not a model. They catch the well-known
 phrasings and miss paraphrases, and some patterns over-match (see
@@ -94,6 +96,11 @@ routes {
 The agent decides on the request body, so `request_body` must be in `events`;
 with `request_headers` alone it allows everything.
 
+This route sends everything under `/v1/` to the agent. From 0.4.0 a body the
+agent cannot read as an AI request (a file upload to `/v1/files`, a JSON body of
+another API, token ids) is refused with 400 unless `--fail-open` is set; see
+[Bodies the agent cannot read](#bodies-the-agent-cannot-read).
+
 ## Install
 
 In the Zentinel bundle from 26.10_8: `zentinel bundle install ai-gateway`
@@ -148,8 +155,8 @@ block in the Zentinel configuration can override them; see
 | `--allowed-models` | empty (all) | Comma-separated model allowlist. A model is allowed when its name contains a listed name, so `gpt-4` also allows `gpt-4o`. A name that is only part of a listed name (`gpt` for `gpt-4o`) and an empty `model` are refused; a body without `model` (Azure OpenAI) is not checked. Env `ALLOWED_MODELS`. |
 | `--max-tokens` | `0` (no limit) | Block requests whose `max_tokens` or `max_output_tokens` field exceeds this. Requests without the field pass. Env `MAX_TOKENS`. |
 | `--add-cost-headers` | `true` | Add `X-AI-Gateway-Cost-Estimated`. Env `ADD_COST_HEADERS`. |
-| `--block-mode` | `true` | Block on prompt injection, jailbreak, PII (with `block`) and schema errors. `false` logs and tags only. Env `BLOCK_MODE`. |
-| `--fail-open` | `false` | Allow a body that is not valid UTF-8 instead of answering 400. Env `FAIL_OPEN`. |
+| `--block-mode` | `true` | Block on prompt injection, jailbreak, PII (with `block`) and schema errors. `false` logs and tags only; a body the agent cannot read is refused all the same. Env `BLOCK_MODE`. |
+| `--fail-open` | `false` | Allow a body that is not valid UTF-8, or that the agent cannot read as an AI request, instead of answering 400 (see [Bodies the agent cannot read](#bodies-the-agent-cannot-read)). Env `FAIL_OPEN`. |
 | `--rate-limit-requests` | `0` (off) | Requests per minute per client IP. Env `RATE_LIMIT_REQUESTS`. |
 | `--rate-limit-tokens` | `0` (off) | Estimated tokens per minute per client IP. Env `RATE_LIMIT_TOKENS`. |
 | `--verbose`, `-v` | `false` | Debug logging. Env `VERBOSE`. |
@@ -159,7 +166,8 @@ The boolean options are switches: passing the flag sets it to `true`, and
 its environment variable, e.g. `BLOCK_MODE=false` or `JAILBREAK_DETECTION=false`.
 
 The model allowlist, the token limit and rate limits block even with
-`--block-mode` off.
+`--block-mode` off, and so does a body the agent cannot read (unless
+`--fail-open` is set).
 
 ### Configuration from Zentinel
 
@@ -213,8 +221,9 @@ allowlist, `max_tokens` limit, rate limit, prompt injection, jailbreak, PII.
 - **Provider detection** by path only: `/openai/deployments/` is Azure OpenAI;
   `/v1/chat/completions`, `/v1/completions`, `/v1/responses` and
   `/v1/embeddings` are OpenAI; `/v1/messages` and `/v1/complete` are Anthropic.
-  Anything else is parsed as OpenAI, then Anthropic, and passes if neither
-  fits.
+  Anything else is parsed as OpenAI, then Anthropic, and is refused with 400 if
+  neither fits, unless `--fail-open` is set (see
+  [Bodies the agent cannot read](#bodies-the-agent-cannot-read)).
 - **What is read**: the text the checks run on comes from
   - `messages` (chat completions), where a message's `content` is a string or
     an array of parts and only the `text` parts are read;
@@ -278,7 +287,8 @@ allowlist, `max_tokens` limit, rate limit, prompt injection, jailbreak, PII.
   message with a non-empty `tool_calls` array, which may leave it out. A
   Responses or embeddings body needs a `model` and an `input` (or, without
   `input`, a string `instructions` or a stored `prompt`); `input` may be token
-  ids, which are valid but not read.
+  ids, which are valid but not read, so the body is unreadable and
+  follows `--fail-open`.
 - **Token estimate**: about four characters per token, over the messages and
   system prompt. Cost estimates use a fixed per-model price table in
   `src/lib.rs` and are rough.
@@ -314,6 +324,85 @@ The agent reports counters (`ai_gateway_requests_total`,
 `ai_gateway_requests_blocked_total`, `ai_gateway_prompt_injection_detections_total`,
 `ai_gateway_pii_detections_total`, `ai_gateway_jailbreak_detections_total`) and
 an `ai_gateway_in_flight_requests` gauge over the protocol.
+
+### Bodies the agent cannot read
+
+From 0.4.0, a body the agent cannot read as an AI request is refused with 400,
+unless `fail-open` is set. The agent is on a route to check AI requests, and a
+body it could not read is a body it did not check, so it is not let through
+because of that.
+
+A body is unreadable when one of its chunks could not be decoded from base64
+(the chunk is lost, so what is left is not the body that was sent; this is
+refused even when nothing at all could be decoded, which is not the empty body
+below), or when it is valid UTF-8 and none of the parsers above reads it:
+
+- not JSON, or JSON of another shape: a file upload (`/v1/files`, a multipart
+  body), a JSON body of another API, a JSON array or string, an object with no
+  `messages`, `prompt`, `input` or `instructions`, an empty `messages`;
+- token ids as `input` (embeddings, Responses) or as the legacy completions
+  `prompt`: they carry no text to check;
+- an `input` that mixes shapes or holds a malformed item, an `instructions`
+  that is not a string or `null`, or a stored `prompt` whose `variables` cannot
+  be read, unless `messages` or a legacy completions `prompt` can be read;
+- a field the parser reads that has another type: a `model` that is not a
+  string (`"model": 5`; `null` is no `model`, and the body is read), a
+  `max_tokens` that is not a non-negative whole number, a `messages` of a shape
+  it does not read, such as a message `content` that is a number. A `prompt` of a
+  shape it does not read, or a `max_output_tokens` that is not a limit, is left
+  out instead: the body is unreadable only when nothing else in it can be read;
+- a body of only white space.
+
+A body that is not valid UTF-8 follows `fail-open` the same way (400 `Invalid
+request body` and the reason code `INVALID_UTF8`). A body of no bytes is not an
+unreadable request: it is allowed, with the audit tag `ai-gateway` alone (with
+`schema-validation` and `block-mode` on, the schema refuses it first, with its
+400). A field that is not read (`tools`, the arguments of a `function_call`, see above)
+does not make a body unreadable; the body is read and the field is left out.
+
+| `fail-open` | Answer | Audit tags | Reason code |
+|---|---|---|---|
+| `false` (default) | 400 `Unrecognized request format` | `ai-gateway`, `blocked`, `unrecognized-format` | `UNRECOGNIZED_FORMAT` |
+| `true` | the body is allowed, untouched: no check runs, no `X-AI-Gateway-*` header is set, and it does not count against the rate limits | `ai-gateway`, `unrecognized-format` | `UNRECOGNIZED_FORMAT` |
+
+Both outcomes are tagged, so they show up in the audit log either way. The agent
+logs each one, without the body: a warning when it is refused, and an `info`
+line when `fail-open` lets it through.
+
+- `block-mode` does not change this: with `--block-mode` off the body is refused
+  all the same, as a body that is not valid UTF-8 is. Only `fail-open` lets one
+  through.
+- Schema validation runs first. With `schema-validation` and `block-mode` on, a
+  body the schema refuses gets the schema's 400 (`SCHEMA_VALIDATION_FAILED`). A
+  body the schema accepts that the agent still cannot read, such as token ids,
+  gets the answer above.
+- The answer is given on the last chunk of the body. With
+  `request-body-mode "stream"` the earlier chunks have gone upstream by then, so
+  the 400 does not keep them from the upstream; use `"buffer"` (the default) or
+  `"inspect-first"` on routes where that matters.
+- `pii-action "redact"` does not apply to a body that is not read: with
+  `fail-open true` it goes upstream as it is, PII included.
+- `fail-open` is the agent's setting for a body it reached and could not read.
+  It is not the filter's `failure-mode`, which decides what happens when the
+  agent cannot be reached at all.
+
+What to look at when you upgrade:
+
+- If the route also carries bodies that are not AI requests (uploads to
+  `/v1/files`, another JSON API behind the same `path-prefix`), those are now
+  refused. Narrow the route to the AI endpoints, or set `fail-open true`, which
+  lets every unreadable body through, AI or not.
+- `fail-open true` switches off every check for a body the agent cannot read,
+  and that includes an AI request: a client that sends a body the agent cannot
+  read but the upstream can (`"model": 5`, `"max_tokens": "100"`, where the
+  upstream accepts them) skips the allowlist, the token and rate limits, and
+  the prompt injection, jailbreak and PII checks. Use it only on a route
+  narrowed to endpoints where that is acceptable.
+- Embeddings with token ids are refused by default too. They hold no text, so
+  `fail-open true` is the only way to let them pass.
+- To see which requests this concerns before refusing them, run with
+  `fail-open true` (on a route where that is acceptable, see above) and search
+  the audit log for `unrecognized-format` (or `UNRECOGNIZED_FORMAT`).
 
 ### PII redaction
 
