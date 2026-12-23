@@ -17,7 +17,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use detection::{JailbreakDetector, PiiDetector, PiiType, PromptInjectionDetector};
 use providers::{AiProvider, AiRequest};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
@@ -308,6 +308,57 @@ struct RequestState {
     undecodable_chunk: bool,
 }
 
+/// How many allowed requests `AllowedRequests` remembers.
+const ALLOWED_REQUESTS_MAX: usize = 10_000;
+
+/// Requests whose body was allowed as it was sent, and that the proxy has not
+/// reported complete yet.
+///
+/// When the proxy sends a request to another upstream (a retry or a fallback),
+/// it replays the body, and the agent gets it a second time, after its state
+/// was released by the last chunk. These IDs tell that replay from a body
+/// whose request the agent knows nothing about. A body the agent replaced is
+/// not remembered: what it decided on is not what the client sent.
+///
+/// Bounded: the oldest ID is forgotten first.
+#[derive(Default)]
+struct AllowedRequests {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl AllowedRequests {
+    fn insert(&mut self, id: String) {
+        if self.ids.insert(id.clone()) {
+            self.order.push_back(id);
+        }
+        while self.order.len() > ALLOWED_REQUESTS_MAX {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &str) {
+        if self.ids.remove(id) {
+            // Requests complete roughly in the order they were allowed, so the
+            // ID is near the front.
+            if let Some(at) = self.order.iter().position(|other| other == id) {
+                self.order.remove(at);
+            }
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.order.clear();
+    }
+}
+
 /// AI Gateway Agent
 pub struct AiGatewayAgent {
     config: RwLock<AiGatewayConfig>,
@@ -322,6 +373,9 @@ pub struct AiGatewayAgent {
     applied_config_hash: Mutex<Option<u64>>,
     /// Per-request state, keyed by correlation ID
     requests: Arc<Mutex<HashMap<String, RequestState>>>,
+    /// Requests whose body was allowed, to know its replay. When both locks
+    /// are held, `requests` is taken first.
+    allowed_requests: Mutex<AllowedRequests>,
     /// Metrics: total requests processed
     requests_total: AtomicU64,
     /// Metrics: requests blocked
@@ -349,6 +403,7 @@ impl AiGatewayAgent {
             jailbreak_detector: JailbreakDetector::new(),
             rate_limiter: RwLock::new(ratelimit::RateLimiter::new(rate_limit_config)),
             requests: Arc::new(Mutex::new(HashMap::new())),
+            allowed_requests: Mutex::new(AllowedRequests::default()),
             base_config: config.clone(),
             applied_config_hash: Mutex::new(None),
             config: RwLock::new(config),
@@ -404,6 +459,85 @@ impl AiGatewayAgent {
         }
         *applied = Some(hash);
         Ok((hash, changed))
+    }
+
+    /// The answer for a body chunk of a request the agent holds no state for.
+    ///
+    /// The state is made by the request headers, so a chunk finds none when
+    /// `request_headers` is missing from the agent's `events`, when the agent
+    /// restarted or was told to shut down in the middle of the request, or
+    /// when the headers went to another agent process. The body cannot be
+    /// checked then, and follows `fail-open` as an unreadable one does.
+    ///
+    /// Two chunks without state are not such a body: the replay of a body that
+    /// was allowed (see `AllowedRequests`), and a body of no bytes.
+    ///
+    /// With `fail-open` on, each chunk is let through, and only the first and
+    /// the last chunk of the body are tagged and logged.
+    async fn no_request_state_response(&self, event: &RequestBodyChunkEvent) -> AgentResponse {
+        if self
+            .allowed_requests
+            .lock()
+            .await
+            .contains(&event.correlation_id)
+        {
+            debug!(
+                correlation_id = %event.correlation_id,
+                chunk_index = event.chunk_index,
+                "Request body was allowed before, letting its replay through"
+            );
+            return AgentResponse::default_allow();
+        }
+
+        if event.is_last && event.chunk_index == 0 && event.data.is_empty() {
+            debug!("Empty request body");
+            return AgentResponse::default_allow().with_audit(AuditMetadata {
+                tags: vec!["ai-gateway".to_string()],
+                ..Default::default()
+            });
+        }
+
+        let reason_codes = vec!["NO_REQUEST_STATE".to_string()];
+        if self.config.read().await.fail_open {
+            if event.is_last {
+                self.requests_total.fetch_add(1, Ordering::Relaxed);
+            }
+            if !event.is_last && event.chunk_index != 0 {
+                return AgentResponse::default_allow();
+            }
+            info!(
+                correlation_id = %event.correlation_id,
+                chunk_index = event.chunk_index,
+                fail_open = true,
+                "Request body has no request state"
+            );
+            return AgentResponse::default_allow().with_audit(AuditMetadata {
+                tags: vec!["ai-gateway".to_string(), "no-request-state".to_string()],
+                reason_codes,
+                ..Default::default()
+            });
+        }
+
+        // The proxy ends the request here, so this is counted once.
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.requests_blocked.fetch_add(1, Ordering::Relaxed);
+        warn!(
+            correlation_id = %event.correlation_id,
+            chunk_index = event.chunk_index,
+            fail_open = false,
+            "Request body has no request state"
+        );
+        AgentResponse::block(400, Some("Request could not be checked".to_string())).with_audit(
+            AuditMetadata {
+                tags: vec![
+                    "ai-gateway".to_string(),
+                    "blocked".to_string(),
+                    "no-request-state".to_string(),
+                ],
+                reason_codes,
+                ..Default::default()
+            },
+        )
     }
 
     /// Process the complete request body
@@ -985,6 +1119,7 @@ impl AgentHandlerV2 for AiGatewayAgent {
         // Clean up any pending requests
         let mut requests = self.requests.lock().await;
         requests.clear();
+        self.allowed_requests.lock().await.clear();
     }
 
     /// Handle drain request from proxy.
@@ -1012,6 +1147,9 @@ impl AgentHandlerV2 for AiGatewayAgent {
             "Request headers received"
         );
 
+        // Headers start a new request, whatever this ID stood for before
+        self.allowed_requests.lock().await.remove(&correlation_id);
+
         // Store request state
         requests.insert(
             correlation_id,
@@ -1033,8 +1171,8 @@ impl AgentHandlerV2 for AiGatewayAgent {
         let state = match requests.get_mut(&event.correlation_id) {
             Some(s) => s,
             None => {
-                // No state for this request, allow it
-                return AgentResponse::default_allow();
+                drop(requests);
+                return self.no_request_state_response(&event).await;
             }
         };
 
@@ -1063,6 +1201,16 @@ impl AgentHandlerV2 for AiGatewayAgent {
 
             let response = self.process_body(&state).await;
 
+            // The proxy may send this body again, for another upstream
+            if matches!(response.decision, Decision::Allow)
+                && response.request_body_mutation.is_none()
+            {
+                self.allowed_requests
+                    .lock()
+                    .await
+                    .insert(event.correlation_id);
+            }
+
             // Track blocked requests
             if matches!(
                 response.decision,
@@ -1087,6 +1235,10 @@ impl AgentHandlerV2 for AiGatewayAgent {
     /// (Zentinel 26.11_3 and later).
     async fn on_request_complete(&self, event: RequestCompleteEvent) -> AgentResponse {
         self.requests.lock().await.remove(&event.correlation_id);
+        self.allowed_requests
+            .lock()
+            .await
+            .remove(&event.correlation_id);
         AgentResponse::default_allow()
     }
 }
@@ -1604,5 +1756,192 @@ mod tests {
 
         agent.on_request_complete(complete_event("again")).await;
         assert_eq!(held(&agent).await, 0);
+    }
+
+    // ---- A body chunk of a request the agent holds no state for ----
+
+    fn assert_no_request_state(response: &AgentResponse, blocked: bool, what: &str) {
+        match &response.decision {
+            Decision::Block { status, .. } => {
+                assert!(blocked, "{what}: refused");
+                assert_eq!(*status, 400, "{what}");
+            }
+            other => assert!(!blocked, "{what}: {other:?}"),
+        }
+        assert_eq!(
+            response.audit.reason_codes,
+            vec!["NO_REQUEST_STATE"],
+            "{what}"
+        );
+        assert!(
+            response.audit.tags.iter().any(|t| t == "no-request-state"),
+            "{what}: {:?}",
+            response.audit.tags
+        );
+        assert_eq!(
+            response.audit.tags.iter().any(|t| t == "blocked"),
+            blocked,
+            "{what}: {:?}",
+            response.audit.tags
+        );
+    }
+
+    /// The headers never reached the agent: the body is refused at its first
+    /// chunk, whether or not that is the last, and nothing is kept for it.
+    #[tokio::test]
+    async fn chunk_without_request_state_is_refused() {
+        for is_last in [true, false] {
+            let agent = AiGatewayAgent::new(AiGatewayConfig::default());
+            let response = agent
+                .on_request_body_chunk(chunk_event("no-headers", 0, is_last, CHAT_BODY))
+                .await;
+            assert_no_request_state(&response, true, &format!("is_last {is_last}"));
+            assert_eq!(held(&agent).await, 0);
+            assert_eq!(agent.requests_total.load(Ordering::Relaxed), 1);
+            assert_eq!(agent.requests_blocked.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    /// `block-mode` turns detections into tags; it does not let a body through
+    /// that was not checked.
+    #[tokio::test]
+    async fn chunk_without_request_state_is_refused_without_block_mode() {
+        let agent = AiGatewayAgent::new(AiGatewayConfig {
+            block_mode: false,
+            ..Default::default()
+        });
+        let response = agent
+            .on_request_body_chunk(chunk_event("no-headers", 0, true, CHAT_BODY))
+            .await;
+        assert_no_request_state(&response, true, "block-mode off");
+    }
+
+    /// With `fail-open` every chunk goes through; the first and the last one
+    /// say that the body was not checked.
+    #[tokio::test]
+    async fn chunk_without_request_state_is_let_through_and_tagged_with_fail_open() {
+        let agent = AiGatewayAgent::new(AiGatewayConfig {
+            fail_open: true,
+            ..Default::default()
+        });
+        for (index, is_last, tagged) in [(0, false, true), (1, false, false), (2, true, true)] {
+            let response = agent
+                .on_request_body_chunk(chunk_event("no-headers", index, is_last, "part"))
+                .await;
+            if tagged {
+                assert_no_request_state(&response, false, &format!("chunk {index}"));
+            } else {
+                assert!(matches!(response.decision, Decision::Allow));
+                assert!(response.audit.tags.is_empty());
+            }
+        }
+        assert_eq!(agent.requests_total.load(Ordering::Relaxed), 1);
+        assert_eq!(agent.requests_blocked.load(Ordering::Relaxed), 0);
+    }
+
+    /// A state lost in the middle of a body (`on_shutdown` clears them) leaves
+    /// a body that was not checked as a whole.
+    #[tokio::test]
+    async fn body_whose_state_was_lost_midway_is_refused() {
+        let agent = AiGatewayAgent::new(AiGatewayConfig::default());
+        agent.on_request_headers(headers_event("lost")).await;
+        agent
+            .on_request_body_chunk(chunk_event("lost", 0, false, "{\"model\":"))
+            .await;
+        agent.on_shutdown(ShutdownReason::Graceful, 1_000).await;
+
+        let response = agent
+            .on_request_body_chunk(chunk_event("lost", 1, true, "\"gpt-4\"}"))
+            .await;
+        assert_no_request_state(&response, true, "after shutdown");
+    }
+
+    /// A body of no bytes holds nothing to check, with state or without.
+    #[tokio::test]
+    async fn empty_body_without_request_state_is_allowed() {
+        let agent = AiGatewayAgent::new(AiGatewayConfig::default());
+        let response = agent
+            .on_request_body_chunk(chunk_event("no-headers", 0, true, ""))
+            .await;
+        assert!(matches!(response.decision, Decision::Allow));
+        assert_eq!(response.audit.tags, vec!["ai-gateway"]);
+
+        // The empty chunk that ends a body the agent did not see is not that.
+        let response = agent
+            .on_request_body_chunk(chunk_event("no-headers", 3, true, ""))
+            .await;
+        assert_no_request_state(&response, true, "empty last chunk");
+    }
+
+    /// The proxy replays the body when it retries on another upstream. It was
+    /// allowed already, and its state is gone: it must not be refused, nor
+    /// count twice.
+    #[tokio::test]
+    async fn replay_of_an_allowed_body_is_allowed_until_the_request_completes() {
+        let agent = AiGatewayAgent::new(AiGatewayConfig::default());
+        agent.on_request_headers(headers_event("retried")).await;
+        for _ in 0..3 {
+            let response = agent
+                .on_request_body_chunk(chunk_event("retried", 0, true, CHAT_BODY))
+                .await;
+            assert!(matches!(response.decision, Decision::Allow));
+        }
+        assert_eq!(agent.requests_total.load(Ordering::Relaxed), 1);
+
+        agent.on_request_complete(complete_event("retried")).await;
+        assert!(!agent.allowed_requests.lock().await.contains("retried"));
+        let response = agent
+            .on_request_body_chunk(chunk_event("retried", 0, true, CHAT_BODY))
+            .await;
+        assert_no_request_state(&response, true, "after the request completed");
+    }
+
+    /// Only an allowed body has a replay to let through, and headers with the
+    /// same ID start a request that is checked as any other.
+    #[tokio::test]
+    async fn refused_body_and_reused_id_are_not_taken_for_a_replay() {
+        let agent = AiGatewayAgent::new(AiGatewayConfig {
+            allowed_models: vec!["gpt-4".to_string()],
+            ..Default::default()
+        });
+        let other_model = CHAT_BODY.replace("gpt-4", "other");
+
+        agent.on_request_headers(headers_event("id")).await;
+        let response = agent
+            .on_request_body_chunk(chunk_event("id", 0, true, &other_model))
+            .await;
+        assert!(matches!(response.decision, Decision::Block { .. }));
+        let response = agent
+            .on_request_body_chunk(chunk_event("id", 0, true, &other_model))
+            .await;
+        assert_no_request_state(&response, true, "after a refusal");
+
+        agent.on_request_headers(headers_event("id")).await;
+        agent
+            .on_request_body_chunk(chunk_event("id", 0, true, CHAT_BODY))
+            .await;
+        agent.on_request_headers(headers_event("id")).await;
+        let response = agent
+            .on_request_body_chunk(chunk_event("id", 0, true, &other_model))
+            .await;
+        assert!(matches!(response.decision, Decision::Block { .. }));
+        assert!(!agent.allowed_requests.lock().await.contains("id"));
+    }
+
+    #[test]
+    fn allowed_requests_forget_the_oldest_first() {
+        let mut allowed = AllowedRequests::default();
+        for n in 0..=ALLOWED_REQUESTS_MAX {
+            allowed.insert(n.to_string());
+        }
+        assert_eq!(allowed.ids.len(), ALLOWED_REQUESTS_MAX);
+        assert_eq!(allowed.order.len(), ALLOWED_REQUESTS_MAX);
+        assert!(!allowed.contains("0"));
+        assert!(allowed.contains("1"));
+
+        allowed.remove("1");
+        allowed.remove("not there");
+        assert!(!allowed.contains("1"));
+        assert_eq!(allowed.order.len(), ALLOWED_REQUESTS_MAX - 1);
     }
 }

@@ -94,7 +94,9 @@ routes {
 ```
 
 The agent decides on the request body, so `request_body` must be in `events`;
-with `request_headers` alone it allows everything.
+with `request_headers` alone it allows everything. `request_headers` must be in
+it too: without the headers the agent refuses every body (see
+[Bodies without request state](#bodies-without-request-state)).
 
 This route sends everything under `/v1/` to the agent. From 0.4.0 a body the
 agent cannot read as an AI request (a file upload to `/v1/files`, a JSON body of
@@ -405,6 +407,26 @@ What to look at when you upgrade:
 - To see which requests this concerns before refusing them, run with
   `fail-open true` (on a route where that is acceptable, see above) and search
   the audit log for `unrecognized-format` (or `UNRECOGNIZED_FORMAT`).
+
+### Bodies without request state
+
+The agent stores what it needs for the checks when it gets the request headers.
+A body chunk of a request it knows nothing about cannot be checked, and follows
+`fail-open` as an unreadable body does. This happens when
+
+- `events` lists `request_body` without `request_headers`;
+- the agent was restarted, or told to shut down, in the middle of the request;
+- several agent processes share one `--grpc-address`, and the body reached
+  another one than the headers did.
+
+| `fail-open` | Answer | Audit tags | Reason code |
+|---|---|---|---|
+| `false` (default) | 400 `Request could not be checked`, on the first such chunk | `ai-gateway`, `blocked`, `no-request-state` | `NO_REQUEST_STATE` |
+| `true` | every chunk is allowed; no check runs | `ai-gateway`, `no-request-state`, on the first and last chunk | `NO_REQUEST_STATE` |
+
+A refusal is logged as a warning, a body let through at `info`. A body of no
+bytes is allowed. So is a body the agent allowed before that the proxy sends
+again because it retries the request on another upstream.
 
 ### PII redaction
 
