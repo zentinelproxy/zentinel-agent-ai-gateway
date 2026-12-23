@@ -106,7 +106,13 @@ impl StringOrList {
     ///
     /// An input that names something but leaves nothing (`""`, `","`) is an
     /// error: an allowlist that silently became empty would allow every model.
-    fn entries(&self, key: &str) -> Result<Vec<String>, String> {
+    /// The `--allowed-models` flag and `ALLOWED_MODELS` go through it too.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming `key` when the input has entries but none is
+    /// usable.
+    pub fn entries(&self, key: &str) -> Result<Vec<String>, String> {
         let raw: Vec<&str> = match self {
             StringOrList::One(s) => vec![s.as_str()],
             StringOrList::Many(v) => v.iter().map(String::as_str).collect(),
